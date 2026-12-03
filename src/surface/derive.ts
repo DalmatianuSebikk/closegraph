@@ -28,6 +28,9 @@ import {
   type VerdictRecord,
 } from "./types";
 
+/** Why one claim was rejected — the summary reads the same for every claim kind. */
+type RejectedClaim = { kind: "functionality" | "wiring" | "access" | "verdict"; name: string; reason: string };
+
 export interface IngestResult {
   target: string;
   scopeChanged: boolean;
@@ -43,7 +46,7 @@ export interface IngestResult {
   rolesCreatedBy: { "agent-created": string[]; given: string[] };
   /** Role nodes of the target after the call — the summary's honest total. */
   rolesTotal: number;
-  rejectedClaims: { kind: "functionality" | "wiring" | "access" | "verdict"; name: string; reason: string }[];
+  rejectedClaims: RejectedClaim[];
 }
 
 const COOKIE_SEEN_CAP = 50;
@@ -168,17 +171,20 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     rawToStored.set(obs.id, storedId);
     // An explicit field list, never a spread of the raw observation: urls are
     // reduced to origin + path, and the response contributes only its status —
-    // every other response fact goes through responseSeen (allowlisted).
+    // every other response fact goes through responseSeen (allowlisted). params
+    // and cookies are copied field by field too: a param is a name and a
+    // location, a cookie is a name — an undocumented `value` never reaches
+    // storage, whatever the tool host did or did not strip.
     const stored: StoredObservation = {
       id: obs.id,
       source: obs.source,
       ...(obs.pageUrl === undefined ? {} : { pageUrl: stripToOriginPath(obs.pageUrl) }),
       request: { method, url, ...(obs.request.contentType === undefined ? {} : { contentType: obs.request.contentType }) },
       ...(obs.as === undefined ? {} : { as: { role: normalizeRoleName(obs.as.role) } }),
-      ...(obs.params === undefined ? {} : { params: obs.params }),
+      ...(obs.params === undefined ? {} : { params: obs.params.map((p) => ({ name: p.name, in: p.in })) }),
       ...(obs.response === undefined ? {} : { response: { status: obs.response.status } }),
       ...(obs.note === undefined ? {} : { note: obs.note }),
-      ...(obs.cookies === undefined ? {} : { cookies: obs.cookies }),
+      ...(obs.cookies === undefined ? {} : { cookies: obs.cookies.filter((cookie) => typeof cookie === "string") }),
       responseSeen: responseSeenOf(sanitized),
       signature,
       sources: [obs.source],
@@ -232,8 +238,9 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     };
     bump(store.upsertNode(endpoint) === "created" ? created : updated, "Endpoint");
 
+    // Param and Cookie nodes derive from the stored (explicit) lists, never the raw input
     const paramSeen = new Set<string>();
-    for (const p of obs.params ?? []) {
+    for (const p of stored.params ?? []) {
       const key = `${p.in}:${p.name}`;
       if (paramSeen.has(key)) continue;
       paramSeen.add(key);
@@ -257,7 +264,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
       }) === "created" ? edgesCreated++ : edgesMerged++;
     }
 
-    for (const cookie of obs.cookies ?? []) {
+    for (const cookie of stored.cookies ?? []) {
       const cqn = `${target}|cookie:${cookie}`;
       const cookieId = makeSurfaceNodeId("Cookie", cqn);
       const cookieNode: SurfaceNode = {
@@ -372,17 +379,26 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     return { storedIds };
   };
 
-  for (const claim of input.claims?.functionalities ?? []) {
-    const evidenceIds = claim.evidence ?? [];
+  /** The evidence gate every claim kind shares: the cited ids must resolve, all
+   *  of them, or the whole claim is rejected (nothing partial). Returns the
+   *  stored ids, or undefined after pushing the rejection. */
+  const admitEvidence = (kind: RejectedClaim["kind"], name: string, ids: readonly string[] | undefined): string[] | undefined => {
+    const evidenceIds = ids ?? [];
     if (evidenceIds.length === 0) {
-      rejectedClaims.push({ kind: "functionality", name: claim.name, reason: "no evidence cited" });
-      continue;
+      rejectedClaims.push({ kind, name, reason: "no evidence cited" });
+      return undefined;
     }
     const { storedIds, bad } = resolveEvidence(evidenceIds);
     if (bad !== undefined) {
-      rejectedClaims.push({ kind: "functionality", name: claim.name, reason: `unknown evidence id: ${bad}` });
-      continue;
+      rejectedClaims.push({ kind, name, reason: `unknown evidence id: ${bad}` });
+      return undefined;
     }
+    return storedIds;
+  };
+
+  for (const claim of input.claims?.functionalities ?? []) {
+    const storedIds = admitEvidence("functionality", claim.name, claim.evidence);
+    if (storedIds === undefined) continue;
     const pageRef = normalizePageUrl(claim.pageUrl);
     const pageQn = `${target}|page:${pageRef}`;
     const existingPage = store.findByQualifiedName("Page", pageQn);
@@ -453,16 +469,8 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
   // Wiring claims run after functionality claims so same-call names resolve.
   for (const claim of input.claims?.wiring ?? []) {
     const label = `${claim.from} -> ${claim.to}`;
-    const evidenceIds = claim.evidence ?? [];
-    if (evidenceIds.length === 0) {
-      rejectedClaims.push({ kind: "wiring", name: label, reason: "no evidence cited" });
-      continue;
-    }
-    const { storedIds, bad } = resolveEvidence(evidenceIds);
-    if (bad !== undefined) {
-      rejectedClaims.push({ kind: "wiring", name: label, reason: `unknown evidence id: ${bad}` });
-      continue;
-    }
+    const storedIds = admitEvidence("wiring", label, claim.evidence);
+    if (storedIds === undefined) continue;
     const fns = store.nodesOf("Functionality");
     const from = fns.filter((f) => f.name === claim.from);
     const to = fns.filter((f) => f.name === claim.to);
@@ -485,16 +493,8 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
   }
 
   for (const claim of input.claims?.access ?? []) {
-    const evidenceIds = claim.evidence ?? [];
-    if (evidenceIds.length === 0) {
-      rejectedClaims.push({ kind: "access", name: claim.name, reason: "no evidence cited" });
-      continue;
-    }
-    const { storedIds, bad } = resolveEvidence(evidenceIds);
-    if (bad !== undefined) {
-      rejectedClaims.push({ kind: "access", name: claim.name, reason: `unknown evidence id: ${bad}` });
-      continue;
-    }
+    const storedIds = admitEvidence("access", claim.name, claim.evidence);
+    if (storedIds === undefined) continue;
     const fns = store.nodesOf("Functionality").filter((f) => f.name === claim.name);
     if (fns.length === 0) {
       rejectedClaims.push({ kind: "access", name: claim.name, reason: `unknown functionality: ${claim.name}` });
@@ -523,16 +523,8 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
   // validated against a pack — a verdict for an unknown rule is stored and
   // rendered as such later.
   for (const claim of input.claims?.verdicts ?? []) {
-    const evidenceIds = claim.evidence ?? [];
-    if (evidenceIds.length === 0) {
-      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: "no evidence cited" });
-      continue;
-    }
-    const { storedIds, bad } = resolveEvidence(evidenceIds);
-    if (bad !== undefined) {
-      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: `unknown evidence id: ${bad}` });
-      continue;
-    }
+    const storedIds = admitEvidence("verdict", claim.ref, claim.evidence);
+    if (storedIds === undefined) continue;
     const resolved = resolveSurfaceRef(store, target, claim.ref);
     if (resolved === undefined) {
       rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: `unknown ref: ${claim.ref}` });
