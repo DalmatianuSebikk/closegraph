@@ -3,14 +3,24 @@
  * Storage is read-through lazy (a handle is created empty on miss and hydrated
  * from `closegraph/surface/<target>/surface.json` when present); snapshots are
  * written best-effort after each successful ingest — a storage outage degrades
- * to in-memory, the graph-service precedent.
+ * to in-memory, the graph-service precedent. A snapshot written by a newer
+ * closegraph opens read-only: this version renders nothing of it and never
+ * replaces it.
  */
-import { createSurfaceStore, restoreSurfaceStore, type SurfaceStore } from "./store";
+import {
+  SNAPSHOT_VERSION,
+  createSurfaceStore,
+  restoreSurfaceStore,
+  type StoredSnapshot,
+  type SurfaceStore,
+} from "./store";
 import { normalizeTarget } from "./normalize";
 import type { PluginStorage } from "../tools/graph-service";
-import type { SurfaceSnapshot } from "./types";
 
 export const SURFACE_INDEX_KEY = "closegraph/surface/index.json";
+
+/** What every surface tool says about a read-only handle (design §7.12). */
+export const NEWER_SNAPSHOT_MESSAGE = "snapshot written by a newer closegraph — upgrade";
 
 export function surfaceStorageKey(target: string): string {
   return `closegraph/surface/${normalizeTarget(target)}/surface.json`;
@@ -18,10 +28,21 @@ export function surfaceStorageKey(target: string): string {
 
 export interface SurfaceHandle {
   readonly target: string;
+  /** Empty when readOnly: the stored snapshot's content is not readable by this version. */
   readonly store: SurfaceStore;
+  /** The stored snapshot was written by a newer closegraph: save() is a no-op
+   *  and ingest refuses rather than replace it. */
+  readonly readOnly: boolean;
+  /** The version that made the handle read-only; absent when it is not. */
+  readonly newerVersion?: number;
   /** Persist best-effort: storage errors are swallowed (the in-memory graph
    *  stays the truth); ALSO updates the index key. Returns whether the write succeeded. */
   save(): Promise<boolean>;
+}
+
+/** The suffix the read tools append to what they print about a read-only handle; "" otherwise. */
+export function readOnlyNote(handle: Pick<SurfaceHandle, "readOnly">): string {
+  return handle.readOnly ? ` — read-only: ${NEWER_SNAPSHOT_MESSAGE}` : "";
 }
 
 export interface SurfaceService {
@@ -64,22 +85,35 @@ export function createSurfaceService(storage?: PluginStorage): SurfaceService {
       if (cached) return cached;
 
       let store: SurfaceStore = createSurfaceStore(target);
+      let newerVersion: number | undefined;
       if (storage) {
         try {
           const raw = await storage.get(surfaceStorageKey(target));
           if (typeof raw === "string") {
-            const snap = JSON.parse(raw) as SurfaceSnapshot;
-            if (snap?.v === 1 && snap.target === target) store = restoreSurfaceStore(snap);
+            const snap = JSON.parse(raw) as StoredSnapshot;
+            const v = snap?.v;
+            if (typeof v === "number" && v > SNAPSHOT_VERSION) {
+              // not this version's to read, and not its to replace — whatever
+              // target the file names: the store stays empty, the handle read-only
+              newerVersion = v;
+            } else if ((v === 1 || v === SNAPSHOT_VERSION) && snap.target === target) {
+              store = restoreSurfaceStore(snap); // a v1 snapshot is converted here, in memory
+            }
+            // any other v, or another target's snapshot: start empty, as today
           }
         } catch {
           // corrupted snapshot — start empty; in-memory stays the truth
         }
       }
 
+      const readOnly = newerVersion !== undefined;
       const handle: SurfaceHandle = {
         target,
         store,
+        readOnly,
+        newerVersion,
         async save(): Promise<boolean> {
+          if (readOnly) return false; // a newer closegraph's snapshot is never replaced
           if (!storage) return false;
           try {
             await storage.set(surfaceStorageKey(target), JSON.stringify(store.toSnapshot()));

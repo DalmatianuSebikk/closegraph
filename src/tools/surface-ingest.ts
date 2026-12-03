@@ -6,7 +6,7 @@
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
 import type { Info } from "@opencode/plugin/promise/tool";
-import type { SurfaceService } from "../surface/surface-service.js";
+import { NEWER_SNAPSHOT_MESSAGE, type SurfaceService } from "../surface/surface-service.js";
 import { deriveIngest, ROLES_CAP, validateIngest, type IngestResult } from "../surface/derive.js";
 import { normalizeTarget } from "../surface/normalize.js";
 import type { IngestInput, SurfaceNodeKind } from "../surface/types.js";
@@ -282,6 +282,9 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
         // remember that so a rejected batch cannot ghost into list()
         knownTarget = (await surface.list()).includes(target);
         const handle = await surface.get(target);
+        // a snapshot written by a newer closegraph is never replaced: refuse
+        // before anything is derived, so nothing is applied and nothing saved
+        if (handle.readOnly) return { content: NEWER_SNAPSHOT_MESSAGE };
         const result = deriveIngest(handle.store, input, new Date().toISOString());
         await handle.save(); // best-effort; in-memory stays the truth
         return { content: renderSummary(result), metadata: { result } };

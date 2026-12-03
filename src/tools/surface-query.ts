@@ -7,7 +7,7 @@
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
 import type { Info } from "@opencode/plugin/promise/tool";
-import type { SurfaceService } from "../surface/surface-service.js";
+import { readOnlyNote, type SurfaceService } from "../surface/surface-service.js";
 import type { SurfaceStore } from "../surface/store.js";
 import { normalizeEndpointPath, normalizeTarget } from "../surface/normalize.js";
 import { resolveSurfaceRef } from "../surface/resolve.js";
@@ -20,9 +20,10 @@ function noMatch(ref: string): string {
   return `surface query: no match for ${ref} — closegraph_surface_report lists pages, functionalities, and endpoints`;
 }
 
-function headerLine(store: SurfaceStore): string {
+/** `note` is readOnlyNote(handle): empty unless the target's snapshot is read-only. */
+function headerLine(store: SurfaceStore, note: string): string {
   const meta = store.meta();
-  return `closegraph surface — target: ${store.target} (last ingest ${meta.lastIngest}, sources: ${[...meta.sources].sort().join(", ")})`;
+  return `closegraph surface — target: ${store.target} (last ingest ${meta.lastIngest}, sources: ${[...meta.sources].sort().join(", ")})${note}`;
 }
 
 function joinCapped(refs: string[]): string {
@@ -50,7 +51,7 @@ function requiresAuthLine(node: SurfaceNode): string {
   return "requires auth: yes (redirect to login observed)";
 }
 
-function renderEndpoint(store: SurfaceStore, node: SurfaceNode): string {
+function renderEndpoint(store: SurfaceStore, node: SurfaceNode, note: string): string {
   const edges = store.edgesOf(node.id);
   const params = edges
     .filter((e) => e.kind === "takes" && e.to !== node.id)
@@ -72,7 +73,7 @@ function renderEndpoint(store: SurfaceStore, node: SurfaceNode): string {
     ...cookies.map((c) => `${c.name} (cookie)`),
   ];
   const lines = [
-    headerLine(store),
+    headerLine(store, note),
     `endpoint: ${node.name}`,
     `provenance: ${node.provenance} (${(node.attrs.sources as string[]).join(", ")})`,
     paramEntries.length > 0 ? `params (${paramEntries.length}): ${paramEntries.join(", ")}` : "params: —",
@@ -85,7 +86,7 @@ function renderEndpoint(store: SurfaceStore, node: SurfaceNode): string {
   return lines.join("\n");
 }
 
-function renderFunctionality(store: SurfaceStore, node: SurfaceNode): string {
+function renderFunctionality(store: SurfaceStore, node: SurfaceNode, note: string): string {
   const edges = store.edgesOf(node.id);
   const calls = edges
     .filter((e) => e.kind === "calls" && e.from === node.id)
@@ -101,7 +102,7 @@ function renderFunctionality(store: SurfaceStore, node: SurfaceNode): string {
     .filter((o): o is StoredObservation => o !== undefined);
 
   const lines = [
-    headerLine(store),
+    headerLine(store, note),
     `functionality: ${fnRef(node)}`,
     `page: ${node.attrs.pageRef}`,
     ...(node.attrs.description ? [`description: ${node.attrs.description}`] : []),
@@ -112,7 +113,7 @@ function renderFunctionality(store: SurfaceStore, node: SurfaceNode): string {
   return lines.join("\n");
 }
 
-function renderPage(store: SurfaceStore, node: SurfaceNode): string {
+function renderPage(store: SurfaceStore, node: SurfaceNode, note: string): string {
   const functionalities = store
     .edgesOf(node.id)
     .filter((e) => e.kind === "contains" && e.from === node.id)
@@ -120,7 +121,7 @@ function renderPage(store: SurfaceStore, node: SurfaceNode): string {
     .map(fnRef)
     .sort();
   return [
-    headerLine(store),
+    headerLine(store, note),
     `page: ${node.attrs.url}`,
     `functionalities (${functionalities.length}): ${joinCapped(functionalities)}`,
   ].join("\n");
@@ -154,17 +155,21 @@ export function createSurfaceQueryTool(surface: SurfaceService): Info {
         if (!(await surface.list()).includes(target)) {
           return { content: noMatch(input.ref) };
         }
-        const store = (await surface.get(target)).store;
+        // a read-only target (newer snapshot) opens as an empty store: nothing
+        // matches, so every line printed about it — the no-match line included — says so
+        const handle = await surface.get(target);
+        const store = handle.store;
+        const note = readOnlyNote(handle);
         const ref = input.ref.trim();
 
         const resolved = resolveSurfaceRef(store, target, ref);
-        if (resolved === undefined) return { content: noMatch(input.ref) };
+        if (resolved === undefined) return { content: noMatch(input.ref) + note };
 
         // bare path with several methods: disambiguation payload lists all
         if ("ambiguous" in resolved) {
           const matches = resolved.ambiguous;
           const content = [
-            headerLine(store),
+            headerLine(store, note),
             `ambiguous path ${normalizeEndpointPath(ref)} — ${matches.length} endpoints match:`,
             ...matches.map((m) => `  ${m.name}`),
           ].join("\n");
@@ -173,10 +178,10 @@ export function createSurfaceQueryTool(surface: SurfaceService): Info {
 
         const { node } = resolved;
         const metadata = { node, edges: jsonSafeEdges(store.edgesOf(node.id)) };
-        if (node.kind === "Endpoint") return { content: renderEndpoint(store, node), metadata };
-        if (node.kind === "Functionality") return { content: renderFunctionality(store, node), metadata };
-        if (node.kind === "Page") return { content: renderPage(store, node), metadata };
-        return { content: noMatch(input.ref) }; // a kind this tool does not render
+        if (node.kind === "Endpoint") return { content: renderEndpoint(store, node, note), metadata };
+        if (node.kind === "Functionality") return { content: renderFunctionality(store, node, note), metadata };
+        if (node.kind === "Page") return { content: renderPage(store, node, note), metadata };
+        return { content: noMatch(input.ref) + note }; // a kind this tool does not render
       } catch (error) {
         return { content: `surface query: ${error instanceof Error ? error.message : String(error)}` };
       }

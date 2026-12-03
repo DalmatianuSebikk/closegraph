@@ -7,7 +7,7 @@
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
 import type { Info } from "@opencode/plugin/promise/tool";
-import type { SurfaceService } from "../surface/surface-service.js";
+import { readOnlyNote, type SurfaceService } from "../surface/surface-service.js";
 import type { SurfaceStore } from "../surface/store.js";
 import { normalizeTarget } from "../surface/normalize.js";
 
@@ -47,7 +47,8 @@ function counts(store: SurfaceStore): SurfaceCounts {
   };
 }
 
-function renderTarget(store: SurfaceStore): { content: string; metadata: SurfaceCounts } {
+/** `note` is readOnlyNote(handle): empty unless the target's snapshot is read-only. */
+function renderTarget(store: SurfaceStore, note: string): { content: string; metadata: SurfaceCounts } {
   const c = counts(store);
   const meta = store.meta();
   const scope = store.scope();
@@ -63,7 +64,7 @@ function renderTarget(store: SurfaceStore): { content: string; metadata: Surface
     .filter((e) => !store.edgesOf(e.id).some((ed) => ed.kind === "calls" && ed.to === e.id))
     .map((e) => `  - ${e.name}`);
   const lines = [
-    `closegraph surface report — target: ${store.target}`,
+    `closegraph surface report — target: ${store.target}${note}`,
     `scope: ${scope.length > 0 ? scope.join(", ") : "(unset — everything recorded is in scope)"}`,
     `last ingest: ${meta.lastIngest || "never"} — sources: ${meta.sources.length > 0 ? [...meta.sources].sort().join(", ") : "none"}`,
     `pages: ${c.pages} · functionalities: ${c.functionalities} · endpoints: ${c.endpoints}${methodsPart} · params: ${c.params} · cookies: ${c.cookies}`,
@@ -102,10 +103,12 @@ export function createSurfaceReportTool(surface: SurfaceService): Info {
           }
           const lines = [`closegraph surface targets (${targets.length}):`];
           for (const t of targets.slice(0, TARGETS_CAP)) {
-            const store = (await surface.get(t)).store;
+            const handle = await surface.get(t);
+            const store = handle.store;
             const c = counts(store);
+            // a read-only target is never listed as a bare "0 endpoints" one
             lines.push(
-              `  - ${t} — ${c.endpoints} endpoints, ${c.functionalities} functionalities, ${c.pages} pages, last ingest ${store.meta().lastIngest || "never"}`,
+              `  - ${t} — ${c.endpoints} endpoints, ${c.functionalities} functionalities, ${c.pages} pages, last ingest ${store.meta().lastIngest || "never"}${readOnlyNote(handle)}`,
             );
           }
           const hidden = targets.length - TARGETS_CAP;
@@ -119,7 +122,8 @@ export function createSurfaceReportTool(surface: SurfaceService): Info {
             content: `surface report: unknown target ${target} — closegraph_surface_report with no target lists them`,
           };
         }
-        const { content, metadata } = renderTarget((await surface.get(target)).store);
+        const handle = await surface.get(target);
+        const { content, metadata } = renderTarget(handle.store, readOnlyNote(handle));
         return { content, metadata };
       } catch (error) {
         return { content: `surface report: ${error instanceof Error ? error.message : String(error)}` };

@@ -1,10 +1,12 @@
 /**
  * In-memory surface store: merge-by-id nodes/edges/observations plus scope
- * flags and a deterministic v1 snapshot. The only writers are ingest
- * derivation (src/surface/derive.ts) and scope changes; every mutation is a
- * merge, nothing is ever silently deleted.
+ * flags and a deterministic snapshot (SNAPSHOT_VERSION). The only writers are
+ * ingest derivation (src/surface/derive.ts) and scope changes; every mutation
+ * is a merge, nothing is ever silently deleted. A v1 snapshot is converted
+ * when it is restored — in memory, never by the read itself.
  */
 import { emptyResponseSeen, mergeResponseSeen } from "./facts";
+import { normalizeEndpointPath, observationSignature, stripToOriginPath, urlPathname } from "./normalize";
 import type {
   StoredObservation,
   SurfaceEdge,
@@ -13,7 +15,16 @@ import type {
   SurfaceNode,
   SurfaceNodeKind,
   SurfaceSnapshot,
+  SurfaceSnapshotV1,
 } from "./types";
+
+/** The snapshot version this closegraph writes. It restores 1 and 2; a snapshot
+ *  with a higher version opens read-only (src/surface/surface-service.ts). */
+export const SNAPSHOT_VERSION = 2;
+
+/** Whatever a `closegraph/surface/<target>/surface.json` may hold: a snapshot
+ *  this version wrote, or one written before roles and response facts. */
+export type StoredSnapshot = SurfaceSnapshotV1 | SurfaceSnapshot;
 
 /** Sorted unique union, keyed by String(el) so 200 and "200" dedupe; original elements kept. */
 function sortedUnion(a: unknown[], b: unknown[]): unknown[] {
@@ -77,17 +88,77 @@ export function createSurfaceStore(target: string): SurfaceStore {
   });
 }
 
-export function restoreSurfaceStore(snap: SurfaceSnapshot): SurfaceStore {
-  const nodes = new Map(snap.nodes.map((n) => [n.id, cloneNode(n)]));
-  const edges = new Map(snap.edges.map((e) => [edgeKey(e), cloneEdge(e)]));
-  const observations = new Map(snap.observations.map((o) => [o.storedId, cloneObservation(o)]));
-  return new SurfaceStoreImpl(snap.target, [...snap.scope], nodes, edges, observations, {
-    lastIngest: snap.meta.lastIngest,
-    sources: [...snap.meta.sources],
-    observationCount: snap.observations.length,
-    ingestCalls: snap.meta.ingestCalls,
-    batchSeq: snap.meta.batchSeq,
+/** Restores a stored snapshot of either version; a v1 snapshot is converted
+ *  first (see convertSnapshotV1) — here, in memory: the converted form reaches
+ *  storage only when the target is next saved. */
+export function restoreSurfaceStore(snap: StoredSnapshot): SurfaceStore {
+  const converted = snap.v === 1;
+  const current = converted ? convertSnapshotV1(snap) : snap;
+  const nodes = new Map(current.nodes.map((n) => [n.id, cloneNode(n)]));
+  const edges = new Map(current.edges.map((e) => [edgeKey(e), cloneEdge(e)]));
+  const observations = new Map(current.observations.map((o) => [o.storedId, cloneObservation(o)]));
+  const store = new SurfaceStoreImpl(current.target, [...current.scope], nodes, edges, observations, {
+    lastIngest: current.meta.lastIngest,
+    sources: [...current.meta.sources],
+    observationCount: current.observations.length,
+    ingestCalls: current.meta.ingestCalls,
+    batchSeq: current.meta.batchSeq,
   });
+  // v1 matched scope on the raw urls: the flags are derived again from the reduced ones
+  if (converted) store.recomputeScope();
+  return store;
+}
+
+/**
+ * Snapshot v1 (before roles and response facts) read as v2. Every stored url
+ * loses its query, fragment and credentials (stripToOriginPath): the request
+ * url, the page url, Page attrs.url, Functionality attrs.pageRef. Each
+ * signature is recomputed from the restored fields — the role component is
+ * empty, v1 had no roles. A v1 observation reported no response facts, so its
+ * responseSeen is "never reported". Identity never changes: ids, qualified
+ * names and stored ids are kept as stored. Like derive.ts, the observation is
+ * built from an explicit field list — nothing a v1 file carries beyond the
+ * contract is carried over.
+ */
+function convertSnapshotV1(snap: SurfaceSnapshotV1): SurfaceSnapshot {
+  return {
+    v: SNAPSHOT_VERSION,
+    target: snap.target,
+    scope: snap.scope,
+    meta: snap.meta,
+    nodes: snap.nodes.map((n): SurfaceNode => {
+      const attrs = { ...n.attrs };
+      if (typeof attrs.url === "string") attrs.url = stripToOriginPath(attrs.url);
+      if (typeof attrs.pageRef === "string") attrs.pageRef = stripToOriginPath(attrs.pageRef);
+      return { ...n, attrs };
+    }),
+    edges: snap.edges,
+    observations: snap.observations.map((o): StoredObservation => {
+      const { method } = o.request;
+      const url = stripToOriginPath(o.request.url);
+      return {
+        id: o.id,
+        source: o.source,
+        ...(o.pageUrl === undefined ? {} : { pageUrl: stripToOriginPath(o.pageUrl) }),
+        request: { method, url },
+        ...(o.params === undefined ? {} : { params: o.params.map((p) => ({ name: p.name, in: p.in })) }),
+        ...(o.response === undefined ? {} : { response: { status: o.response.status } }),
+        ...(o.cookies === undefined ? {} : { cookies: o.cookies.filter((cookie) => typeof cookie === "string") }),
+        ...(o.note === undefined ? {} : { note: o.note }),
+        responseSeen: emptyResponseSeen(),
+        signature: observationSignature(method, normalizeEndpointPath(urlPathname(url)), o),
+        sources: o.sources,
+        count: o.count,
+        firstSeen: o.firstSeen,
+        lastSeen: o.lastSeen,
+        batch: o.batch,
+        storedId: o.storedId,
+        outOfScope: o.outOfScope,
+        endpointQn: o.endpointQn,
+        ...(o.pageQn === undefined ? {} : { pageQn: o.pageQn }),
+      };
+    }),
+  };
 }
 
 function edgeKey(e: Pick<SurfaceEdge, "kind" | "from" | "to">): string {
@@ -286,7 +357,7 @@ class SurfaceStoreImpl implements SurfaceStore {
     const edges = [...this.#edges.values()].sort((a, b) => (edgeKey(a) < edgeKey(b) ? -1 : 1)).map(cloneEdge);
     const observations = this.observations().map(cloneObservation);
     return {
-      v: 1,
+      v: SNAPSHOT_VERSION,
       target: this.target,
       scope: [...this.#scope],
       meta: this.meta(),

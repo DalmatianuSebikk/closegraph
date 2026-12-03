@@ -225,7 +225,8 @@ export interface SurfaceMeta {
 }
 
 export interface SurfaceSnapshot {
-  readonly v: 1;
+  /** SNAPSHOT_VERSION (src/surface/store.ts). */
+  readonly v: 2;
   readonly target: string;
   scope: string[];
   meta: SurfaceMeta;
@@ -233,6 +234,22 @@ export interface SurfaceSnapshot {
   edges: SurfaceEdge[];
   observations: StoredObservation[];
 }
+
+/** A stored observation as snapshot v1 kept it: the stored fields without the
+ *  role tag and the response facts, `request.url` raw (query and fragment
+ *  included, no contentType), `response` the status alone, and a 4-component
+ *  signature (`method|path|params|status`). */
+export type StoredObservationV1 = Omit<StoredObservation, "request" | "response" | "as" | "responseSeen"> & {
+  readonly request: { method: string; url: string };
+  readonly response?: { status: number };
+};
+
+/** The snapshot as the closegraph before roles and response facts wrote it.
+ *  restoreSurfaceStore converts it to v2 in memory; a read never rewrites it. */
+export type SurfaceSnapshotV1 = Omit<SurfaceSnapshot, "v" | "observations"> & {
+  readonly v: 1;
+  observations: StoredObservationV1[];
+};
 
 export function makeSurfaceNodeId(kind: SurfaceNodeKind, qualifiedName: string): string {
   return `${kind}:${qualifiedName}`;
