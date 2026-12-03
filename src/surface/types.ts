@@ -39,6 +39,9 @@ export interface SurfaceNode {
  *   qualifiedName = `${target}|page:${normalizedUrl}`
  * Functionality attrs: { pageRef (normalizedPageUrl), description?, evidence: string[],
  *   sources: string[], firstSeen, lastSeen }; qualifiedName = `${target}|fn:${pageRef}::${name}`
+ *   written by an access claim (the latest accepted claim replaces them):
+ *   { intendedRoles: string[] (normalized, sorted unique), intendedBecause: string,
+ *     intendedProvenance: "declared" | "agent-inferred", intendedEvidence: string[] }
  * Param attrs: { location: ParamLocation }
  *   qualifiedName = `${endpointQn}|param:${location}:${name}`
  * Cookie attrs: { seenOn: string[] (endpoint qns, sorted, capped 50) }
@@ -46,6 +49,8 @@ export interface SurfaceNode {
  * Role attrs: { origin: "given" | "agent-created", rank?: number, note?: string,
  *   sources: string[], firstSeen, lastSeen }
  *   qualifiedName = `${target}|role:${normalizedRoleName}`
+ * Endpoint/Functionality attrs written by verdict claims: { verdicts: VerdictRecord[]
+ *   (at most 20, one per rule — by direct mutation, never through upsertNode) }
  */
 
 export type SurfaceEdgeKind = "contains" | "calls" | "takes" | "receives" | "wires";
@@ -130,6 +135,17 @@ export interface VerdictClaim {
   readonly outcome: VerdictOutcome;
   readonly note?: string;
   readonly evidence: string[];
+}
+
+/** One stored verdict, by rule, on the lead's subject (an Endpoint or Functionality). */
+export interface VerdictRecord {
+  readonly ruleId: string;
+  readonly outcome: VerdictOutcome;
+  readonly note?: string;
+  /** Observation ids (stored). */
+  readonly evidence: string[];
+  readonly firstSeen: string;
+  readonly lastSeen: string;
 }
 
 export interface FunctionalityClaim {

@@ -246,7 +246,8 @@ class SurfaceStoreImpl implements SurfaceStore {
    *   flagged (linked via endpointQn / seenOn); a node with no backing
    *   observation is never flagged by this pass;
    * - Page: attrs.url (origin + path of the page url first seen); Functionality:
-   *   attrs.pageRef — direct prefix checks, so claim-only nodes flag too.
+   *   attrs.pageRef — direct prefix checks, so claim-only nodes flag too;
+   * - Role: never flagged — a role has no url, so it belongs to no scope rule.
    * Widening un-flags (nodes are never deleted). Returns how many
    * nodes+observations are flagged after the pass.
    */
@@ -271,7 +272,7 @@ class SurfaceStoreImpl implements SurfaceStore {
       } else if (n.kind === "Cookie") {
         const seenOn = (n.attrs.seenOn as string[] | undefined) ?? [];
         out = seenOn.some((qn) => flaggedEndpointQns.has(qn));
-      } else out = false;
+      } else out = false; // Role: no url, never out of scope
       n.outOfScope = out;
       if (out) flagged++;
     }

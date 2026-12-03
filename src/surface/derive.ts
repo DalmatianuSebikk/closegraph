@@ -16,6 +16,7 @@ import {
   urlPathname,
 } from "./normalize";
 import { assertHeadersAllowed, endpointFactsAttrs, responseSeenOf, sanitizeResponse, type SanitizedResponse } from "./facts";
+import { resolveSurfaceRef } from "./resolve";
 import {
   makeSurfaceNodeId,
   type IngestInput,
@@ -24,6 +25,7 @@ import {
   type StoredObservation,
   type SurfaceNode,
   type SurfaceNodeKind,
+  type VerdictRecord,
 } from "./types";
 
 export interface IngestResult {
@@ -35,15 +37,27 @@ export interface IngestResult {
   edgesCreated: number;
   edgesMerged: number;
   observations: { total: number; new: number; merged: number; outOfScope: number };
-  rejectedClaims: { kind: "functionality" | "wiring"; name: string; reason: string }[];
+  /** Normalized names of the Role nodes this call created (declared or auto-created), sorted. */
+  rolesCreated: string[];
+  /** The same names by who stated them — the summary names the agent's own inventions. */
+  rolesCreatedBy: { "agent-created": string[]; given: string[] };
+  /** Role nodes of the target after the call — the summary's honest total. */
+  rolesTotal: number;
+  rejectedClaims: { kind: "functionality" | "wiring" | "access" | "verdict"; name: string; reason: string }[];
 }
 
 const COOKIE_SEEN_CAP = 50;
+/** Roles per target — past it the whole call is rejected before anything is stored (design §7.2). */
+export const ROLES_CAP = 20;
+/** Verdict records per node, one per rule. */
+const VERDICTS_CAP = 20;
 
 /**
  * The whole-call gate, run before the store is touched in any way: duplicate
  * observation ids · a scope rule carrying a query string or fragment · a
- * response header value outside the allowlist · a blank `as.role`.
+ * response header value outside the allowlist · a blank `as.role` or role
+ * name · a `rank` on a role not declared as given · an access claim without
+ * roles · a verdict claim without ref or ruleId.
  */
 export function validateIngest(input: IngestInput): void {
   const seenIds = new Set<string>();
@@ -60,12 +74,54 @@ export function validateIngest(input: IngestInput): void {
   for (const obs of input.observations) {
     if (obs.as !== undefined) normalizeRoleName(obs.as.role);
   }
+  // ranks are the analyst's alone — the agent must not invent them
+  for (const role of input.roles ?? []) {
+    const name = normalizeRoleName(role.name);
+    if (role.rank !== undefined && role.origin !== "given") {
+      throw new Error(`rank is analyst-declared only (role ${name})`);
+    }
+  }
+  for (const claim of input.claims?.access ?? []) {
+    if (claim.roles.length === 0) throw new Error(`access claim ${claim.name}: roles must list at least one role`);
+    for (const role of claim.roles) normalizeRoleName(role);
+  }
+  for (const claim of input.claims?.verdicts ?? []) {
+    if (claim.ref.length === 0 || claim.ruleId.length === 0) throw new Error("verdict claim needs a ref and a ruleId");
+  }
+}
+
+/**
+ * The roles cap (design §7.2): existing roles ∪ declared ∪ named by `as` must
+ * fit ROLES_CAP. Past it the whole call is rejected BEFORE anything is stored
+ * — an observation is never stored under a role that has no node, and never
+ * silently untagged. Returns the names that do not exist yet (normalized, sorted).
+ */
+function gateRolesCap(store: SurfaceStore, input: IngestInput, target: string): string[] {
+  const existing = store.nodesOf("Role").map((n) => n.qualifiedName.slice(`${target}|role:`.length));
+  const existingSet = new Set(existing);
+  const wouldAdd = new Set<string>();
+  for (const role of input.roles ?? []) {
+    const name = normalizeRoleName(role.name);
+    if (!existingSet.has(name)) wouldAdd.add(name);
+  }
+  for (const obs of input.observations) {
+    if (obs.as === undefined) continue;
+    const name = normalizeRoleName(obs.as.role);
+    if (!existingSet.has(name)) wouldAdd.add(name);
+  }
+  const additions = [...wouldAdd].sort();
+  if (existing.length + additions.length > ROLES_CAP) {
+    throw new Error(`roles cap exceeded (${ROLES_CAP}): existing ${existing.join(", ")}; would add ${additions.join(", ")}`);
+  }
+  return additions;
 }
 
 export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: string): IngestResult {
   validateIngest(input);
   const target = normalizeTarget(input.target);
   if (target !== store.target) throw new Error(`target mismatch: ${input.target} (store: ${store.target})`);
+  // nothing is stored yet: the roles cap rejects the whole call here, scope and batch included
+  const newRoles = gateRolesCap(store, input, target);
 
   const created: Partial<Record<SurfaceNodeKind, number>> = {};
   const updated: Partial<Record<SurfaceNodeKind, number>> = {};
@@ -118,7 +174,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
       source: obs.source,
       ...(obs.pageUrl === undefined ? {} : { pageUrl: stripToOriginPath(obs.pageUrl) }),
       request: { method, url, ...(obs.request.contentType === undefined ? {} : { contentType: obs.request.contentType }) },
-      ...(obs.as === undefined ? {} : { as: obs.as }),
+      ...(obs.as === undefined ? {} : { as: { role: normalizeRoleName(obs.as.role) } }),
       ...(obs.params === undefined ? {} : { params: obs.params }),
       ...(obs.response === undefined ? {} : { response: { status: obs.response.status } }),
       ...(obs.note === undefined ? {} : { note: obs.note }),
@@ -246,6 +302,65 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     }
   }
 
+  // Role nodes. Declared roles (`roles[]`) upsert first so a role the analyst
+  // stated is never created as agent-created by an observation naming it;
+  // the cap has already admitted every name below.
+  const rolesCreatedBy: IngestResult["rolesCreatedBy"] = { "agent-created": [], given: [] };
+  for (const role of input.roles ?? []) {
+    const name = normalizeRoleName(role.name);
+    const qn = `${target}|role:${name}`;
+    const existing = store.findByQualifiedName("Role", qn);
+    // never the reverse: an agent-created declaration does not downgrade a given role
+    if (existing?.provenance === "declared" && role.origin !== "given") continue;
+    // a rank is only ever read from `roles[]`; a later declaration without one keeps the analyst's
+    const rank = role.rank ?? (role.origin === "given" && typeof existing?.attrs.rank === "number" ? existing.attrs.rank : undefined);
+    const attrs: Record<string, unknown> = {
+      origin: role.origin,
+      ...(rank !== undefined ? { rank } : {}),
+      ...(role.note !== undefined ? { note: role.note } : {}),
+      sources: ["agent"],
+      firstSeen: nowIso,
+      lastSeen: nowIso,
+    };
+    if (store.upsertNode({ id: makeSurfaceNodeId("Role", qn), kind: "Role", name: qn, qualifiedName: qn, provenance: role.origin === "given" ? "declared" : "agent-inferred", outOfScope: false, attrs }) === "created") {
+      bump(created, "Role");
+      rolesCreatedBy[role.origin].push(name);
+    } else {
+      bump(updated, "Role");
+    }
+  }
+  // Observations are ground truth: traffic is never dropped for a missing
+  // declaration — an `as` naming a role without a node creates it as
+  // agent-created, sourced from the observations tagged as it. An existing
+  // role is left exactly as it is.
+  const asSources = new Map<string, string[]>();
+  for (const obs of input.observations) {
+    if (obs.as === undefined) continue;
+    const name = normalizeRoleName(obs.as.role);
+    const sources = asSources.get(name) ?? [];
+    if (!sources.includes(obs.source)) sources.push(obs.source);
+    asSources.set(name, sources);
+  }
+  for (const name of newRoles) {
+    const qn = `${target}|role:${name}`;
+    if (store.findByQualifiedName("Role", qn) !== undefined) continue;
+    bump(
+      store.upsertNode({
+        id: makeSurfaceNodeId("Role", qn),
+        kind: "Role",
+        name: qn,
+        qualifiedName: qn,
+        provenance: "agent-inferred",
+        outOfScope: false,
+        attrs: { origin: "agent-created", sources: (asSources.get(name) ?? []).sort(), firstSeen: nowIso, lastSeen: nowIso },
+      }) === "created"
+        ? created
+        : updated,
+      "Role",
+    );
+    rolesCreatedBy["agent-created"].push(name);
+  }
+
   /** Resolve a claim evidence id: raw id of this batch, or an already-stored id. */
   const resolveEvidence = (ids: readonly string[]): { storedIds: string[]; bad?: string } => {
     const storedIds: string[] = [];
@@ -369,6 +484,96 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     }
   }
 
+  for (const claim of input.claims?.access ?? []) {
+    const evidenceIds = claim.evidence ?? [];
+    if (evidenceIds.length === 0) {
+      rejectedClaims.push({ kind: "access", name: claim.name, reason: "no evidence cited" });
+      continue;
+    }
+    const { storedIds, bad } = resolveEvidence(evidenceIds);
+    if (bad !== undefined) {
+      rejectedClaims.push({ kind: "access", name: claim.name, reason: `unknown evidence id: ${bad}` });
+      continue;
+    }
+    const fns = store.nodesOf("Functionality").filter((f) => f.name === claim.name);
+    if (fns.length === 0) {
+      rejectedClaims.push({ kind: "access", name: claim.name, reason: `unknown functionality: ${claim.name}` });
+      continue;
+    }
+    if (fns.length > 1) {
+      rejectedClaims.push({ kind: "access", name: claim.name, reason: `ambiguous functionality: ${claim.name} (${fns.length} matches)` });
+      continue;
+    }
+    const fn = fns[0]!;
+    // a declared intent is the analyst's word — an agent guess never overwrites it
+    if (fn.attrs.intendedProvenance === "declared" && claim.provenance !== "declared") {
+      rejectedClaims.push({ kind: "access", name: claim.name, reason: "a declared access claim already exists — agent guess ignored" });
+      continue;
+    }
+    // direct mutation, never upsertNode: a later claim REPLACES the intent
+    // (the store's array union would pile guesses on top of each other)
+    fn.attrs.intendedRoles = [...new Set(claim.roles.map(normalizeRoleName))].sort();
+    fn.attrs.intendedBecause = claim.because;
+    fn.attrs.intendedProvenance = claim.provenance;
+    fn.attrs.intendedEvidence = storedIds;
+    fn.attrs.lastSeen = nowIso;
+  }
+
+  // Verdict claims: one record per rule on the lead's subject. `ruleId` is not
+  // validated against a pack — a verdict for an unknown rule is stored and
+  // rendered as such later.
+  for (const claim of input.claims?.verdicts ?? []) {
+    const evidenceIds = claim.evidence ?? [];
+    if (evidenceIds.length === 0) {
+      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: "no evidence cited" });
+      continue;
+    }
+    const { storedIds, bad } = resolveEvidence(evidenceIds);
+    if (bad !== undefined) {
+      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: `unknown evidence id: ${bad}` });
+      continue;
+    }
+    const resolved = resolveSurfaceRef(store, target, claim.ref);
+    if (resolved === undefined) {
+      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: `unknown ref: ${claim.ref}` });
+      continue;
+    }
+    if ("ambiguous" in resolved) {
+      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: `ambiguous ref: ${claim.ref} (${resolved.ambiguous.length} matches)` });
+      continue;
+    }
+    // the subject: the endpoint or functionality itself; a param's verdict lands on
+    // its endpoint (qualifiedName before `|param:`) — anything else is not a lead's subject
+    let subject = resolved.node;
+    if (subject.kind === "Param") {
+      subject = store.findByQualifiedName("Endpoint", subject.qualifiedName.slice(0, subject.qualifiedName.indexOf("|param:"))) ?? subject;
+    }
+    if (subject.kind !== "Endpoint" && subject.kind !== "Functionality") {
+      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: "verdicts attach to an endpoint or functionality" });
+      continue;
+    }
+    // direct mutation, never upsertNode: records are objects and the store
+    // unions array attrs by String(el) — a union would duplicate every record
+    const verdicts = (subject.attrs.verdicts as VerdictRecord[] | undefined) ?? [];
+    const prior = verdicts.find((v) => v.ruleId === claim.ruleId);
+    if (prior === undefined && verdicts.length >= VERDICTS_CAP) {
+      rejectedClaims.push({ kind: "verdict", name: claim.ref, reason: `verdict cap (${VERDICTS_CAP} rules) reached on this node` });
+      continue;
+    }
+    const record: VerdictRecord = {
+      ruleId: claim.ruleId,
+      outcome: claim.outcome,
+      ...(claim.note !== undefined ? { note: claim.note } : {}),
+      evidence: storedIds,
+      firstSeen: prior?.firstSeen ?? nowIso,
+      lastSeen: nowIso,
+    };
+    if (prior === undefined) verdicts.push(record);
+    else verdicts[verdicts.indexOf(prior)] = record; // latest wins, firstSeen kept
+    subject.attrs.verdicts = verdicts;
+    subject.attrs.lastSeen = nowIso;
+  }
+
   store.recomputeScope(); // ALWAYS — scope flags reflect the final rules
   store.touch(
     [...new Set(input.observations.map((obs) => obs.source))],
@@ -384,6 +589,9 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     edgesCreated,
     edgesMerged,
     observations: obsCounts,
+    rolesCreated: [...rolesCreatedBy["agent-created"], ...rolesCreatedBy.given].sort(),
+    rolesCreatedBy: { "agent-created": rolesCreatedBy["agent-created"].sort(), given: rolesCreatedBy.given.sort() },
+    rolesTotal: store.nodesOf("Role").length,
     rejectedClaims,
   };
 }
