@@ -12,7 +12,9 @@
  * counted as untagged and nothing else.
  *
  * Unknown is not "no": a role that never reached an endpoint has no counts,
- * so its cell is `?` — never `ok`, never `denied`.
+ * so its cell is `?` — never `ok`, never `denied`. A functionality's cell is
+ * rolled up from its endpoints' own cells, so a role that reached one of them
+ * but never tried another is partial (`~`) there — never `ok`.
  */
 import { authRequired } from "./normalize";
 import type { SurfaceStore } from "./store";
@@ -58,8 +60,10 @@ export interface RoleGap {
   provenance: "declared" | "agent-inferred";
   /** Their reasons — the analyst's first, each once — joined with "; ". */
   because: string;
-  /** Stored ids of the endpoint's observations as the role, capped at 10. */
+  /** The endpoint's observations as the role: the first 10 stored ids, storedId order. */
   evidence: string[];
+  /** The exact number of stored observations the gap rests on — the total `evidence` is capped from. */
+  evidenceTotal: number;
 }
 
 export interface Capability {
@@ -69,7 +73,11 @@ export interface Capability {
   byEndpoint: Map<string, Map<string, EndpointRoleStat>>;
   /** endpointId → observations without `as` (by `count`). */
   untagged: Map<string, number>;
-  /** functionalityId → role → cell; every known role has a cell. */
+  /**
+   * functionalityId → role → cell; every known role has a cell. Rolled up from the
+   * endpoints the functionality calls (rollUp): all ok → ok · all denied → denied ·
+   * none exercised as the role → ? · anything partial → ~ · calls nothing → ?.
+   */
   byFunctionality: Map<string, Map<string, Cell>>;
   /** functionalityId → its access claim. */
   intent: Map<string, FunctionalityIntent>;
@@ -80,11 +88,28 @@ export interface Capability {
 /** Stored ids one gap cites. */
 const GAP_EVIDENCE_CAP = 10;
 
+/** No counts at all — cellOf reads it as `?`: the role never reached that endpoint. */
+const NO_TRAFFIC = { ok: 0, denied: 0, other: 0 };
+
 /** none → "?" · only ok → "ok" · only denied → "denied" · else "~" */
 export function cellOf(stat: { ok: number; denied: number; other: number }): Cell {
   if (stat.ok === 0 && stat.denied === 0 && stat.other === 0) return "?";
   if (stat.denied === 0 && stat.other === 0) return "ok";
   if (stat.ok === 0 && stat.other === 0) return "denied";
+  return "~";
+}
+
+/**
+ * A functionality's cell for one role, rolled up from the cells of the
+ * endpoints it calls (design §7.4): all `ok` → `ok` · all `denied` →
+ * `denied` · none exercised → `?` · anything partial → `~`. A role that
+ * reached one endpoint but never tried another is partial — never `ok` — so
+ * a never-tried state-changing endpoint stays visible.
+ */
+function rollUp(cells: readonly Cell[]): Cell {
+  if (cells.length === 0 || cells.every((c) => c === "?")) return "?"; // calls nothing, or never exercised as the role
+  if (cells.every((c) => c === "ok")) return "ok";
+  if (cells.every((c) => c === "denied")) return "denied";
   return "~";
 }
 
@@ -157,20 +182,13 @@ export function deriveCapability(store: SurfaceStore): Capability {
     }
   }
 
-  // functionality × role: the union of the counts over the endpoints it calls
+  // functionality × role: rolled up from each called endpoint's OWN cell
   const byFunctionality = new Map<string, Map<string, Cell>>();
   for (const fn of functionalities) {
     const cells = new Map<string, Cell>();
     for (const { name } of roles) {
-      const sum = { ok: 0, denied: 0, other: 0 };
-      for (const endpointId of calledBy.get(fn.id) ?? []) {
-        const stat = byEndpoint.get(endpointId)?.get(name);
-        if (stat === undefined) continue;
-        sum.ok += stat.ok;
-        sum.denied += stat.denied;
-        sum.other += stat.other;
-      }
-      cells.set(name, cellOf(sum));
+      const endpointCells = (calledBy.get(fn.id) ?? []).map((endpointId) => cellOf(byEndpoint.get(endpointId)?.get(name) ?? NO_TRAFFIC));
+      cells.set(name, rollUp(endpointCells));
     }
     byFunctionality.set(fn.id, cells);
   }
@@ -210,7 +228,15 @@ function gapsOn(endpointId: string, tallies: Iterable<PairTally>, intents: Funct
     if (intendedRoles.includes(tally.role)) continue;
     const rank = rankOf.get(tally.role);
     if (rank !== undefined && rank >= lowestIntendedRank) continue;
-    gaps.push({ endpointId, role: tally.role, intendedRoles, provenance, because, evidence: tally.storedIds.slice(0, GAP_EVIDENCE_CAP) });
+    gaps.push({
+      endpointId,
+      role: tally.role,
+      intendedRoles,
+      provenance,
+      because,
+      evidence: tally.storedIds.slice(0, GAP_EVIDENCE_CAP),
+      evidenceTotal: tally.storedIds.length,
+    });
   }
   return gaps.sort((a, b) => byString(a.role, b.role));
 }
