@@ -5,7 +5,14 @@
  * rejected, never partially applied).
  */
 import { inScope, type SurfaceStore } from "./store";
-import { isLoginPath, normalizeEndpointPath, normalizePageUrl, normalizeTarget } from "./normalize";
+import {
+  authRequired,
+  normalizeEndpointPath,
+  normalizePageUrl,
+  normalizeTarget,
+  observationSignature,
+  urlPathname,
+} from "./normalize";
 import {
   makeSurfaceNodeId,
   type IngestInput,
@@ -26,33 +33,6 @@ export interface IngestResult {
   edgesMerged: number;
   observations: { total: number; new: number; merged: number; outOfScope: number };
   rejectedClaims: { kind: "functionality" | "wiring"; name: string; reason: string }[];
-}
-
-/** See StoredObservation.signature. Params render as sorted "location:name" joined with "|". */
-function signatureOf(method: string, path: string, obs: Observation): string {
-  const params = (obs.params ?? []).map((p) => `${p.in}:${p.name}`).sort().join("|");
-  const status = obs.response?.status ?? "";
-  return `${method}|${path}|${params}|${status}`;
-}
-
-function urlPath(url: string): string {
-  try {
-    return new URL(url).pathname;
-  } catch {
-    return url; // relative — normalizeEndpointPath passes it through
-  }
-}
-
-/** 401/403, or a 3xx whose redirect target is a login path. v1: Location arrives
- *  via note ONLY, as "redirect:<path>" — the response headers are not in the contract. */
-function authRequired(obs: Observation): boolean {
-  const status = obs.response?.status;
-  if (status === 401 || status === 403) return true;
-  if (status !== undefined && status >= 300 && status < 400) {
-    const m = /^redirect:(\S+)$/.exec(obs.note ?? "");
-    if (m && isLoginPath(m[1])) return true;
-  }
-  return false;
 }
 
 const COOKIE_SEEN_CAP = 50;
@@ -99,8 +79,8 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
 
   for (const obs of input.observations) {
     const method = obs.request.method.trim().toUpperCase();
-    const path = normalizeEndpointPath(urlPath(obs.request.url));
-    const signature = signatureOf(method, path, obs);
+    const path = normalizeEndpointPath(urlPathname(obs.request.url));
+    const signature = observationSignature(method, path, obs);
     const existingStoredId = signatureIndex.get(signature);
     const storedId = existingStoredId ?? `batch:${batch}/${obs.id}`;
     signatureIndex.set(signature, storedId);

@@ -7,8 +7,8 @@
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
 
-export type SurfaceNodeKind = "Page" | "Functionality" | "Endpoint" | "Param" | "Cookie";
-export type Provenance = "observed" | "openapi" | "agent-inferred";
+export type SurfaceNodeKind = "Page" | "Functionality" | "Endpoint" | "Param" | "Cookie" | "Role";
+export type Provenance = "observed" | "openapi" | "agent-inferred" | "declared";
 export type ParamLocation = "query" | "body" | "header" | "path" | "cookie";
 
 export interface SurfaceNode {
@@ -36,6 +36,9 @@ export interface SurfaceNode {
  *   qualifiedName = `${endpointQn}|param:${location}:${name}`
  * Cookie attrs: { seenOn: string[] (endpoint qns, sorted, capped 50) }
  *   qualifiedName = `${target}|cookie:${name}`
+ * Role attrs: { origin: "given" | "agent-created", rank?: number, note?: string,
+ *   sources: string[], firstSeen, lastSeen }
+ *   qualifiedName = `${target}|role:${normalizedRoleName}`
  */
 
 export type SurfaceEdgeKind = "contains" | "calls" | "takes" | "receives" | "wires";
@@ -56,17 +59,70 @@ export interface SurfaceEdge {
 
 export type ObservationSource = "puppeteer" | "burp-proxy" | "burp-request" | "openapi" | "manual";
 
+/** Set-Cookie attributes — never the value. */
+export interface SetCookieFacts {
+  readonly name: string;
+  readonly httponly?: boolean;
+  readonly secure?: boolean;
+  readonly samesite?: string;
+  readonly domain?: string;
+  readonly path?: string;
+}
+
 export interface Observation {
   /** Unique within the ingest call; stored namespaced as `batch:<n>/<id>`. */
   readonly id: string;
   readonly source: ObservationSource;
   /** Page the browser showed when this request fired (pages only; absent for pure-API scans). */
   readonly pageUrl?: string;
-  readonly request: { method: string; url: string };
+  readonly request: { method: string; url: string; contentType?: string };
   readonly params?: { name: string; in: ParamLocation }[];
-  readonly response?: { status: number };
   readonly cookies?: string[];
+  /** The role the request was sent as; absent = untagged (belongs to no role). */
+  readonly as?: { role: string };
+  readonly response?: {
+    status: number;
+    /** MIME only. */
+    contentType?: string;
+    /** Every response header name seen, lowercased. */
+    headerNames?: string[];
+    /** Values, ONLY for the allowlisted non-secret headers (design §7.1). */
+    headers?: Record<string, string>;
+    /** Attributes only — never the value. */
+    setCookies?: SetCookieFacts[];
+    /** Param NAMES whose value reappeared. */
+    reflected?: { body?: string[]; location?: string[] };
+  };
   readonly note?: string;
+}
+
+/** A role stated by the analyst (`origin: "given"`, ranks allowed) or created by the agent. */
+export interface RoleInput {
+  readonly name: string;
+  readonly rank?: number;
+  readonly origin: "given" | "agent-created";
+  readonly note?: string;
+}
+
+/** Intended roles of a functionality — declared by the analyst or inferred by the agent. */
+export interface AccessClaim {
+  readonly name: string;
+  readonly pageUrl?: string;
+  readonly roles: string[];
+  readonly because: string;
+  readonly provenance: "declared" | "agent-inferred";
+  readonly evidence: string[];
+}
+
+export type VerdictOutcome = "confirmed" | "not-exploitable" | "inconclusive";
+
+/** An analyst verdict on one lead; `ref` resolves with the query tool's resolution order. */
+export interface VerdictClaim {
+  readonly ref: string;
+  readonly ruleId: string;
+  readonly outcome: VerdictOutcome;
+  readonly note?: string;
+  readonly evidence: string[];
 }
 
 export interface FunctionalityClaim {
@@ -89,11 +145,18 @@ export interface IngestInput {
   readonly target: string;
   readonly scope?: string[];
   readonly observations: Observation[];
-  readonly claims?: { functionalities?: FunctionalityClaim[]; wiring?: WiringClaim[] };
+  /** Upserted as Role nodes (cap 20 per target). */
+  readonly roles?: RoleInput[];
+  readonly claims?: {
+    functionalities?: FunctionalityClaim[];
+    wiring?: WiringClaim[];
+    access?: AccessClaim[];
+    verdicts?: VerdictClaim[];
+  };
 }
 
 export interface StoredObservation extends Observation {
-  /** `${method}|${normalizedPath}|${sorted "${location}:${name}" params}|${status ?? ""}` */
+  /** `${method}|${normalizedPath}|${sorted "${location}:${name}" params}|${status ?? ""}|${normalizedRole ?? ""}` */
   readonly signature: string;
   /** ALL sources that ever saw this signature (sorted, unique). */
   readonly sources: string[];

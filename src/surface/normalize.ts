@@ -8,6 +8,7 @@
  *   a page is a concrete screen, an endpoint is a route template — /users/123 and
  *   /users/456 are different pages but the same endpoint route. (Plan ruling, ledgered.)
  */
+import type { Observation } from "./types";
 
 const DEFAULT_PORTS = new Set(["80", "443"]);
 const LOGIN_SEGMENT = /^(login|signin|sign-in|auth|sso|oauth)$/i;
@@ -103,4 +104,69 @@ export function pathParamName(path: string): string | undefined {
   return splitPathIdentity(path)
     .split("/")
     .find((segment) => /^\{[^}]+\}$/.test(segment));
+}
+
+/** The stored-url rule: origin + path — query, fragment and credentials dropped.
+ *  "https://User:Pw@Shop.Example.com:443/a/b?x=1#f" -> "https://shop.example.com/a/b".
+ *  Relative or unparseable input is cut at the first "?" or "#". */
+export function stripToOriginPath(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return parsed.origin === "null" ? splitPathIdentity(url) : `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return splitPathIdentity(url);
+  }
+}
+
+/** Trimmed, lowercased role name — `Admin` and `admin` are one role.
+ *  Throws on an empty name (a role is never silently dropped). */
+export function normalizeRoleName(name: string): string {
+  const trimmed = name.trim();
+  if (trimmed.length === 0) throw new Error(`invalid role name: ${JSON.stringify(name)}`);
+  return trimmed.toLowerCase();
+}
+
+/** The MIME of a Content-Type, parameters dropped: "Text/HTML; charset=utf-8" -> "text/html".
+ *  undefined when absent or empty. */
+export function mimeOf(contentType: string | undefined): string | undefined {
+  if (contentType === undefined) return undefined;
+  const semi = contentType.indexOf(";");
+  const mime = (semi === -1 ? contentType : contentType.slice(0, semi)).trim().toLowerCase();
+  return mime.length > 0 ? mime : undefined;
+}
+
+/** Pathname of an absolute url; the input itself when relative or unparseable. */
+export function urlPathname(url: string): string {
+  try {
+    return new URL(url).pathname;
+  } catch {
+    return url; // relative — normalizeEndpointPath passes it through
+  }
+}
+
+/** See StoredObservation.signature. Params render as sorted "location:name" joined with "|";
+ *  the fifth component is the normalized role, empty for an untagged observation.
+ *  Throws on a blank role name (normalizeRoleName). */
+export function observationSignature(
+  method: string,
+  path: string,
+  obs: Pick<Observation, "params" | "response" | "as">,
+): string {
+  const params = (obs.params ?? []).map((p) => `${p.in}:${p.name}`).sort().join("|");
+  const status = obs.response?.status ?? "";
+  const role = obs.as ? normalizeRoleName(obs.as.role) : "";
+  return `${method}|${path}|${params}|${status}|${role}`;
+}
+
+/** 401/403, or a 3xx whose redirect target is a login path — from the `location` response
+ *  header (name matched case-insensitively, through urlPathname) or from the
+ *  "redirect:<path>" note. */
+export function authRequired(obs: Pick<Observation, "response" | "note">): boolean {
+  const status = obs.response?.status;
+  if (status === 401 || status === 403) return true;
+  if (status === undefined || status < 300 || status >= 400) return false;
+  const location = Object.entries(obs.response?.headers ?? {}).find(([name]) => name.toLowerCase() === "location")?.[1];
+  if (location !== undefined && isLoginPath(urlPathname(location))) return true;
+  const m = /^redirect:(\S+)$/.exec(obs.note ?? "");
+  return m !== null && isLoginPath(m[1]);
 }

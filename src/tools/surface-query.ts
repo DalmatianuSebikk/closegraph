@@ -1,16 +1,17 @@
 /**
  * closegraph_surface_query: read side of the black-box surface family.
- * Resolves one ref (functionality `url :: name` > page url > `METHOD /path`
- * > bare path with disambiguation) and renders the node's facts with the
- * same honesty rules as the code-graph tools — caps disclosed, exact totals,
- * provenance and scope flags always explicit.
+ * Resolves one ref through resolveSurfaceRef (exact node id > functionality
+ * `url :: name` > page url > `METHOD /path` > bare path with disambiguation)
+ * and renders the node's facts with the same honesty rules as the code-graph
+ * tools — caps disclosed, exact totals, provenance and scope flags always explicit.
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
 import type { Info } from "@opencode/plugin/promise/tool";
 import type { SurfaceService } from "../surface/surface-service.js";
 import type { SurfaceStore } from "../surface/store.js";
-import { normalizeEndpointPath, normalizePageUrl, normalizeTarget } from "../surface/normalize.js";
-import { parseEndpointRef, type SurfaceEdge, type SurfaceNode, type StoredObservation } from "../surface/types.js";
+import { normalizeEndpointPath, normalizeTarget } from "../surface/normalize.js";
+import { resolveSurfaceRef } from "../surface/resolve.js";
+import type { SurfaceEdge, SurfaceNode, StoredObservation } from "../surface/types.js";
 
 /** Every rendered list caps at 10 with the hidden count disclosed. */
 const LIST_CAP = 10;
@@ -156,65 +157,26 @@ export function createSurfaceQueryTool(surface: SurfaceService): Info {
         const store = (await surface.get(target)).store;
         const ref = input.ref.trim();
 
-        // 1. exact functionality ref: `<page-url> :: <name>`
-        const sep = ref.indexOf(" :: ");
-        if (sep !== -1) {
-          try {
-            const fn = store.findByQualifiedName(
-              "Functionality",
-              `${target}|fn:${normalizePageUrl(ref.slice(0, sep).trim())}::${ref.slice(sep + 4)}`,
-            );
-            if (fn) {
-              return { content: renderFunctionality(store, fn), metadata: { node: fn, edges: jsonSafeEdges(store.edgesOf(fn.id)) } };
-            }
-          } catch {
-            // page part is not a valid url — fall through to the next form
-          }
+        const resolved = resolveSurfaceRef(store, target, ref);
+        if (resolved === undefined) return { content: noMatch(input.ref) };
+
+        // bare path with several methods: disambiguation payload lists all
+        if ("ambiguous" in resolved) {
+          const matches = resolved.ambiguous;
+          const content = [
+            headerLine(store),
+            `ambiguous path ${normalizeEndpointPath(ref)} — ${matches.length} endpoints match:`,
+            ...matches.map((m) => `  ${m.name}`),
+          ].join("\n");
+          return { content, metadata: { matches } };
         }
 
-        // 2. exact page url
-        try {
-          const page = store.findByQualifiedName("Page", `${target}|page:${normalizePageUrl(ref)}`);
-          if (page) {
-            return { content: renderPage(store, page), metadata: { node: page, edges: jsonSafeEdges(store.edgesOf(page.id)) } };
-          }
-        } catch {
-          // not an absolute url — fall through
-        }
-
-        // 3. exact endpoint ref: `METHOD /path`
-        const parsed = parseEndpointRef(ref);
-        if (parsed) {
-          const ep = store.findByQualifiedName(
-            "Endpoint",
-            `${target}|${normalizeEndpointPath(parsed.path)}|${parsed.method}`,
-          );
-          if (ep) {
-            return { content: renderEndpoint(store, ep), metadata: { node: ep, edges: jsonSafeEdges(store.edgesOf(ep.id)) } };
-          }
-        }
-
-        // 4. bare path: any-method match, disambiguate when several
-        if (ref.startsWith("/")) {
-          const path = normalizeEndpointPath(ref);
-          const matches = store
-            .nodesOf("Endpoint")
-            .filter((n) => n.qualifiedName.startsWith(`${target}|${path}|`));
-          if (matches.length === 1) {
-            const ep = matches[0]!;
-            return { content: renderEndpoint(store, ep), metadata: { node: ep, edges: jsonSafeEdges(store.edgesOf(ep.id)) } };
-          }
-          if (matches.length > 1) {
-            const content = [
-              headerLine(store),
-              `ambiguous path ${path} — ${matches.length} endpoints match:`,
-              ...matches.map((m) => `  ${m.name}`),
-            ].join("\n");
-            return { content, metadata: { matches } };
-          }
-        }
-
-        return { content: noMatch(input.ref) };
+        const { node } = resolved;
+        const metadata = { node, edges: jsonSafeEdges(store.edgesOf(node.id)) };
+        if (node.kind === "Endpoint") return { content: renderEndpoint(store, node), metadata };
+        if (node.kind === "Functionality") return { content: renderFunctionality(store, node), metadata };
+        if (node.kind === "Page") return { content: renderPage(store, node), metadata };
+        return { content: noMatch(input.ref) }; // a kind this tool does not render
       } catch (error) {
         return { content: `surface query: ${error instanceof Error ? error.message : String(error)}` };
       }
