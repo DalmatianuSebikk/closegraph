@@ -4,6 +4,7 @@
  * derivation (src/surface/derive.ts) and scope changes; every mutation is a
  * merge, nothing is ever silently deleted.
  */
+import { emptyResponseSeen, mergeResponseSeen } from "./facts";
 import type {
   StoredObservation,
   SurfaceEdge,
@@ -61,7 +62,7 @@ export interface SurfaceStore {
   edgesOf(id: string): SurfaceEdge[]; // both directions, kind+id-sorted
   observation(storedId: string): StoredObservation | undefined;
   observations(): StoredObservation[]; // storedId-sorted
-  upsertObservation(obs: StoredObservation): "created" | "merged"; // sources union, count+, lastSeen
+  upsertObservation(obs: StoredObservation): "created" | "merged"; // sources union, count+, lastSeen, responseSeen merged
   recomputeScope(): number; // set outOfScope on EVERY node/observation vs scope(); "" scope = all in scope; returns flagged count
   toSnapshot(): SurfaceSnapshot; // deterministic: nodes/edges/observations sorted
 }
@@ -232,6 +233,7 @@ class SurfaceStoreImpl implements SurfaceStore {
       count: existing.count + Math.max(1, o.count),
       lastSeen: o.lastSeen > existing.lastSeen ? o.lastSeen : existing.lastSeen,
       outOfScope: o.outOfScope,
+      responseSeen: mergeResponseSeen(existing.responseSeen ?? emptyResponseSeen(), o.responseSeen),
     });
     return "merged";
   }
@@ -243,8 +245,8 @@ class SurfaceStoreImpl implements SurfaceStore {
    * - Endpoint/Param/Cookie nodes: flagged iff ANY backing observation is
    *   flagged (linked via endpointQn / seenOn); a node with no backing
    *   observation is never flagged by this pass;
-   * - Page: attrs.url (raw first seen); Functionality: attrs.pageRef —
-   *   direct prefix checks, so claim-only nodes flag too.
+   * - Page: attrs.url (origin + path of the page url first seen); Functionality:
+   *   attrs.pageRef — direct prefix checks, so claim-only nodes flag too.
    * Widening un-flags (nodes are never deleted). Returns how many
    * nodes+observations are flagged after the pass.
    */

@@ -26,9 +26,16 @@ export interface SurfaceNode {
 
 /**
  * Endpoint attrs: { method, path, statusSeen: number[], requiresAuth: boolean,
- *   contentTypeSeen?: string[], sources: string[], firstSeen, lastSeen }
+ *   contentTypeSeen: string[], requestContentTypeSeen: string[], headerNamesSeen: string[],
+ *   headerReportingCount: number, headerPresence: Record<string, number>,
+ *   headerValuesSeen: Record<string, string[]>,
+ *   setCookieFlags: Record<string, { httponly: boolean; secure: boolean; samesite?: string }>,
+ *   reflectedBody: string[], reflectedLocation: string[], serverErrorCount: number,
+ *   sources: string[], firstSeen, lastSeen }
+ *   (response aggregates — see src/surface/facts.ts; absent on nodes stored before
+ *   they existed, which read as "never reported")
  *   name = `${method} ${path}`; qualifiedName = `${target}|${path}|${method}`
- * Page attrs: { url (raw first seen), sources: string[], firstSeen, lastSeen }
+ * Page attrs: { url (origin + path of the page url first seen), sources: string[], firstSeen, lastSeen }
  *   qualifiedName = `${target}|page:${normalizedUrl}`
  * Functionality attrs: { pageRef (normalizedPageUrl), description?, evidence: string[],
  *   sources: string[], firstSeen, lastSeen }; qualifiedName = `${target}|fn:${pageRef}::${name}`
@@ -155,6 +162,26 @@ export interface IngestInput {
   };
 }
 
+/** Response facts a stored observation keeps — the only response detail stored
+ *  beyond `status` (header VALUES only for the allowlisted names, see facts.ts). */
+export interface ResponseSeen {
+  readonly contentTypes: string[];
+  /** Header names reported across the merged observations; lowercased, sorted unique. */
+  readonly headerNames: string[];
+  /** Values seen per allowlisted header, at most 3 each (first-seen order). */
+  readonly headerValues: Record<string, string[]>;
+  /** By cookie name; the latest observation's flags win. */
+  readonly setCookies: SetCookieFacts[];
+  /** Param NAMES whose value reappeared in the body / in a redirect location. */
+  readonly reflectedBody: string[];
+  readonly reflectedLocation: string[];
+  /** Merged observations that reported `headerNames` — an observation that did not
+   *  report them is "unknown", never "none" (design §7.1). */
+  readonly headerReportingCount: number;
+}
+
+/** `request.url` and `pageUrl` are stored reduced to origin + path (stripToOriginPath);
+ *  `response` carries only `status` — every other response fact lives in `responseSeen`. */
 export interface StoredObservation extends Observation {
   /** `${method}|${normalizedPath}|${sorted "${location}:${name}" params}|${status ?? ""}|${normalizedRole ?? ""}` */
   readonly signature: string;
@@ -170,6 +197,7 @@ export interface StoredObservation extends Observation {
   outOfScope: boolean;
   readonly endpointQn: string;
   readonly pageQn?: string;
+  readonly responseSeen: ResponseSeen;
 }
 
 export interface SurfaceMeta {

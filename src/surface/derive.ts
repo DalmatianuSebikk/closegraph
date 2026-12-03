@@ -9,10 +9,13 @@ import {
   authRequired,
   normalizeEndpointPath,
   normalizePageUrl,
+  normalizeRoleName,
   normalizeTarget,
   observationSignature,
+  stripToOriginPath,
   urlPathname,
 } from "./normalize";
+import { assertHeadersAllowed, endpointFactsAttrs, responseSeenOf, sanitizeResponse, type SanitizedResponse } from "./facts";
 import {
   makeSurfaceNodeId,
   type IngestInput,
@@ -37,12 +40,30 @@ export interface IngestResult {
 
 const COOKIE_SEEN_CAP = 50;
 
-export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: string): IngestResult {
+/**
+ * The whole-call gate, run before the store is touched in any way: duplicate
+ * observation ids · a scope rule carrying a query string or fragment · a
+ * response header value outside the allowlist · a blank `as.role`.
+ */
+export function validateIngest(input: IngestInput): void {
   const seenIds = new Set<string>();
   for (const obs of input.observations) {
     if (seenIds.has(obs.id)) throw new Error(`duplicate observation id: ${obs.id}`);
     seenIds.add(obs.id);
   }
+  for (const rule of input.scope ?? []) {
+    if (rule.includes("?") || rule.includes("#")) {
+      throw new Error(`scope rule must not contain a query string or fragment: ${rule}`);
+    }
+  }
+  assertHeadersAllowed(input.observations);
+  for (const obs of input.observations) {
+    if (obs.as !== undefined) normalizeRoleName(obs.as.role);
+  }
+}
+
+export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: string): IngestResult {
+  validateIngest(input);
   const target = normalizeTarget(input.target);
   if (target !== store.target) throw new Error(`target mismatch: ${input.target} (store: ${store.target})`);
 
@@ -71,6 +92,8 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
 
   interface Derived {
     obs: Observation;
+    /** The storable view of `obs.response`; undefined when there was no response. */
+    sanitized: SanitizedResponse | undefined;
     stored: StoredObservation;
     method: string;
     path: string;
@@ -79,31 +102,40 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
 
   for (const obs of input.observations) {
     const method = obs.request.method.trim().toUpperCase();
+    const url = stripToOriginPath(obs.request.url);
     const path = normalizeEndpointPath(urlPathname(obs.request.url));
+    const sanitized = obs.response === undefined ? undefined : sanitizeResponse(obs.response);
     const signature = observationSignature(method, path, obs);
     const existingStoredId = signatureIndex.get(signature);
     const storedId = existingStoredId ?? `batch:${batch}/${obs.id}`;
     signatureIndex.set(signature, storedId);
     rawToStored.set(obs.id, storedId);
-    derived.push({
-      obs,
-      method,
-      path,
-      stored: {
-        ...obs,
-        request: { method, url: obs.request.url },
-        signature,
-        sources: [obs.source],
-        count: 1,
-        firstSeen: nowIso,
-        lastSeen: nowIso,
-        batch,
-        storedId,
-        outOfScope: scope.length > 0 && !inScope(scope, obs.request.url),
-        endpointQn: `${target}|${path}|${method}`,
-        pageQn: obs.pageUrl ? `${target}|page:${normalizePageUrl(obs.pageUrl)}` : undefined,
-      },
-    });
+    // An explicit field list, never a spread of the raw observation: urls are
+    // reduced to origin + path, and the response contributes only its status —
+    // every other response fact goes through responseSeen (allowlisted).
+    const stored: StoredObservation = {
+      id: obs.id,
+      source: obs.source,
+      ...(obs.pageUrl === undefined ? {} : { pageUrl: stripToOriginPath(obs.pageUrl) }),
+      request: { method, url, ...(obs.request.contentType === undefined ? {} : { contentType: obs.request.contentType }) },
+      ...(obs.as === undefined ? {} : { as: obs.as }),
+      ...(obs.params === undefined ? {} : { params: obs.params }),
+      ...(obs.response === undefined ? {} : { response: { status: obs.response.status } }),
+      ...(obs.note === undefined ? {} : { note: obs.note }),
+      ...(obs.cookies === undefined ? {} : { cookies: obs.cookies }),
+      responseSeen: responseSeenOf(sanitized),
+      signature,
+      sources: [obs.source],
+      count: 1,
+      firstSeen: nowIso,
+      lastSeen: nowIso,
+      batch,
+      storedId,
+      outOfScope: scope.length > 0 && !inScope(scope, url),
+      endpointQn: `${target}|${path}|${method}`,
+      pageQn: obs.pageUrl ? `${target}|page:${normalizePageUrl(obs.pageUrl)}` : undefined,
+    };
+    derived.push({ obs, sanitized, method, path, stored });
   }
 
   const obsCounts = { total: input.observations.length, new: 0, merged: 0, outOfScope: 0 };
@@ -119,7 +151,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
   const obsProvenance = (obs: Observation): Provenance => (obs.source === "openapi" ? "openapi" : "observed");
 
   for (const d of derived) {
-    const { obs, stored, method, path } = d;
+    const { obs, sanitized, stored, method, path } = d;
     const evidence = [stored.storedId];
     const endpointQn = stored.endpointQn!;
     const endpointId = makeSurfaceNodeId("Endpoint", endpointQn);
@@ -136,6 +168,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
         path,
         statusSeen: obs.response?.status !== undefined ? [obs.response.status] : [],
         requiresAuth: existing?.attrs.requiresAuth === true || authRequired(obs),
+        ...endpointFactsAttrs(existing?.attrs ?? {}, sanitized, obs.request.contentType),
         sources: [obs.source],
         firstSeen: nowIso,
         lastSeen: nowIso,
@@ -207,7 +240,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
         qualifiedName: pageQn,
         provenance: existingPage?.provenance ?? obsProvenance(obs),
         outOfScope: false,
-        attrs: { url: obs.pageUrl, sources: [obs.source], firstSeen: nowIso, lastSeen: nowIso },
+        attrs: { url: stripToOriginPath(obs.pageUrl), sources: [obs.source], firstSeen: nowIso, lastSeen: nowIso },
       };
       bump(store.upsertNode(page) === "created" ? created : updated, "Page");
     }
@@ -246,7 +279,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
         qualifiedName: pageQn,
         provenance: existingPage?.provenance ?? "agent-inferred",
         outOfScope: false,
-        attrs: { url: claim.pageUrl, sources: ["agent"], firstSeen: nowIso, lastSeen: nowIso },
+        attrs: { url: stripToOriginPath(claim.pageUrl), sources: ["agent"], firstSeen: nowIso, lastSeen: nowIso },
       }) === "created"
         ? created
         : updated,
