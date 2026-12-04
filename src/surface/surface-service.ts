@@ -36,7 +36,8 @@ export interface SurfaceHandle {
   /** The version that made the handle read-only; absent when it is not. */
   readonly newerVersion?: number;
   /** Persist best-effort: storage errors are swallowed (the in-memory graph
-   *  stays the truth); ALSO updates the index key. Returns whether the write succeeded. */
+   *  stays the truth); ALSO updates the index key. Returns whether the write succeeded —
+   *  false when the snapshot failed, or when an index that cannot be read was left alone. */
   save(): Promise<boolean>;
 }
 
@@ -49,7 +50,8 @@ export interface SurfaceService {
   /** normalizeTarget(input); storage read-through; creates an empty store on miss. Overlapping
    *  calls share one load — every caller of a target holds the same store. */
   get(target: string): Promise<SurfaceHandle>;
-  /** Cached targets UNION index key targets (sorted). */
+  /** Cached targets UNION index key targets (sorted). Rejects with `surface index unreadable: …`
+   *  when the index cannot be read: which targets exist is then unknown, never "none". */
   list(): Promise<string[]>;
   invalidate(target?: string): void; // drop cache (never deletes storage)
 }
@@ -60,16 +62,26 @@ export function createSurfaceService(storage?: PluginStorage): SurfaceService {
    *  one overwrite an ingest acknowledged on the other. */
   const loads = new Map<string, Promise<SurfaceHandle>>();
 
+  /**
+   * The index's targets. No index at all is known-empty (nothing was ever indexed). An index
+   * that cannot be read is UNKNOWN, and throws — never an empty list: which targets exist is
+   * exactly what it says, and "unknown" must not read as "none" (the handlers map the throw
+   * to their typed unavailable).
+   */
   async function readIndex(): Promise<string[]> {
     if (!storage) return [];
+    let targets: string[];
     try {
       const raw = await storage.get(SURFACE_INDEX_KEY);
-      if (typeof raw !== "string") return [];
-      const parsed = JSON.parse(raw) as { targets?: string[] };
-      return Array.isArray(parsed.targets) ? parsed.targets : [];
-    } catch {
-      return []; // unreadable index — treat as empty, never throw
+      if (raw === undefined) return [];
+      if (typeof raw !== "string") throw new Error(`not a string at ${SURFACE_INDEX_KEY}`);
+      const parsed = JSON.parse(raw) as { targets?: unknown };
+      if (parsed === null || typeof parsed !== "object" || !Array.isArray(parsed.targets)) throw new Error(`no targets list in ${SURFACE_INDEX_KEY}`);
+      targets = parsed.targets as string[];
+    } catch (error) {
+      throw new Error(`surface index unreadable: ${error instanceof Error ? error.message : String(error)}`);
     }
+    return targets;
   }
 
   async function writeIndex(targets: string[]): Promise<boolean> {
@@ -122,8 +134,15 @@ export function createSurfaceService(storage?: PluginStorage): SurfaceService {
         } catch {
           return false;
         }
-        const targets = new Set([...(await readIndex()), target]);
-        return writeIndex([...targets]);
+        // the snapshot is saved. The index is a listing that must be read to be extended: one
+        // that cannot be read is never replaced (that would drop every target it names), and
+        // save stays best-effort — the read paths say "index unreadable", this says "not saved"
+        try {
+          const targets = new Set([...(await readIndex()), target]);
+          return writeIndex([...targets]);
+        } catch {
+          return false;
+        }
       },
     };
   }

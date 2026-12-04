@@ -282,8 +282,10 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
         // role names, ranks, claim shape) runs before any handle exists
         validateIngest(input);
         // a target not in list() yet would be CREATED (cached) by the get below —
-        // remember that so a rejected batch cannot ghost into list()
-        knownTarget = (await surface.list()).includes(target);
+        // remember that so a rejected batch cannot ghost into list(). A list() that
+        // fails (an unreadable index) is no verdict on the target: unknown, treated
+        // like a target not listed yet — the ingest itself needs no index to apply
+        knownTarget = await surface.list().then((targets) => targets.includes(target), () => false);
         const handle = await surface.get(target);
         // a snapshot written by a newer closegraph is never replaced: refuse
         // before anything is derived, so nothing is applied and nothing saved
