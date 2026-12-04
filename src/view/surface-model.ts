@@ -15,6 +15,8 @@
  *   as `—`, and an out-of-scope node says so — and never becomes a tip to test.
  * - A failure is state, never a throw: unavailable lands in `unavailable`, a miss in
  *   `notice` (the inspector shows its own).
+ * - A read-only target — a snapshot written by a newer closegraph — opens with empty
+ *   rows and says why in the footer, for as long as it is on screen.
  * - A response for a screen that is no longer current is dropped: `loadSeq` guards the
  *   target screens, `detailSeq` the inspector (two quick opens land on the last asked).
  *   `whenSettled()` waits only for the loads that can still land.
@@ -121,7 +123,7 @@ export interface SurfaceState {
   layout: "cards" | "outline";
   cards?: { page: SurfacePagePayload; selectedRef?: string };
   unavailable?: string;
-  /** A footer line: the last action's miss. */
+  /** A footer line: the last action's miss, or — while there is none — why a read-only target shows nothing. */
   notice?: string;
 }
 
@@ -153,6 +155,12 @@ const MATRIX_CORNER = "Functionality";
 const OUT_OF_SCOPE = " (out of scope)";
 /** An empty picker is a fact about the store, never a silent blank screen. */
 const NO_TARGETS = "no targets recorded yet";
+/**
+ * What every surface tool says about a read-only handle — `NEWER_SNAPSHOT_MESSAGE` in
+ * surface-service.ts, copied rather than imported: that module reads snapshots from
+ * disk, and a view module stays pure. A test pins the two equal.
+ */
+const READ_ONLY_NOTICE = "snapshot written by a newer closegraph — upgrade";
 
 const DEFAULT_DIMS = { width: 80, height: 24 };
 
@@ -410,6 +418,15 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return Math.max(0, Math.min(at - max + 1, total - max));
   }
 
+  /**
+   * An inspector scroll inside its content: never above the first line, never below the last.
+   * ONE bound for the write (j/k) and for the read (state) — a value stored past the end
+   * would make every following `k` change nothing visible until it wound back below it.
+   */
+  function clampScroll(value: number, lineCount: number, height: number): number {
+    return Math.max(0, Math.min(value, lineCount - height));
+  }
+
   /** The open page as cards: only on the outline, only from 80 columns, and only while the cursor is on a row INSIDE an open page — on the page's own row no card would be the selection. */
   function cardsState(): SurfaceState["cards"] {
     const item = selectedItem();
@@ -441,15 +458,28 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return lines;
   }
 
+  /** The inspector's height in lines: the list's row budget minus the panel's two border rows. */
+  const inspectorHeight = (): number => Math.max(1, dims.height - CHROME_ROWS - INSPECTOR_BORDER_ROWS);
+
+  /** The inspector's lines right now: the node's once its detail landed, else the one line that says it is loading, or why it did not. */
+  function inspectorLines(): InspectorLine[] {
+    if (inspector === undefined) return [];
+    return inspector.status === "ready" ? detailLines(inspector.payload) : [{ text: inspector.status === "loading" ? "loading…" : inspector.message, dim: true }];
+  }
+
+  /** j/k while the inspector owns the keys: one line, clamped at the write against the content on show. */
+  function scrollInspector(delta: number): void {
+    inspScroll = clampScroll(inspScroll + delta, inspectorLines().length, inspectorHeight());
+  }
+
   function inspectorState(): SurfaceState["inspector"] {
     if (!inspectorShown || inspector === undefined) return undefined;
-    const height = Math.max(1, dims.height - CHROME_ROWS - INSPECTOR_BORDER_ROWS);
-    const lines: InspectorLine[] =
-      inspector.status === "ready" ? detailLines(inspector.payload) : [{ text: inspector.status === "loading" ? "loading…" : inspector.message, dim: true }];
+    const lines = inspectorLines();
+    const height = inspectorHeight();
     return {
       title: inspector.status === "ready" ? `${inspector.payload.kind} ${inspector.payload.name}` : inspector.ref,
       lines,
-      scroll: Math.max(0, Math.min(inspScroll, Math.max(0, lines.length - height))),
+      scroll: clampScroll(inspScroll, lines.length, height),
       height,
     };
   }
@@ -787,7 +817,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     switch (action) {
       case "up":
       case "down":
-        if (panel === "inspector") inspScroll = Math.max(0, inspScroll + (action === "up" ? -1 : 1));
+        if (panel === "inspector") scrollInspector(action === "up" ? -1 : 1);
         else move(action === "up" ? -1 : 1);
         break;
       case "left":
@@ -858,19 +888,47 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return buildTestTipPrompt(tipInput(base, tip, tip.onRef)); // the tip's own node — the endpoint, never a functionality that rolls it up
   }
 
-  /** Repeater: the node's request by ref, with the observations that carry it. Explain: the node as its inspector shows it. `undefined` with no node to act on. */
+  /**
+   * Repeater: the node's request by ref, with the observations that carry it. Explain:
+   * the node as its inspector shows it. Each says `… +N more` when the rpc's cap hid
+   * rows, the exact count coming from the detail's totals. `undefined` with no node.
+   */
   function opsPrompt(op: "repeater" | "explain"): string | undefined {
     const f = focus();
     if (overview === undefined || f === undefined) return undefined;
     const detail = f.detail;
-    if (op === "repeater") return buildRepeaterPrompt({ target: overview.target, ref: f.ref, evidence: detail?.evidence.ids ?? [] });
+    if (op === "repeater") {
+      return buildRepeaterPrompt({
+        target: overview.target,
+        ref: f.ref,
+        evidence: detail?.evidence.ids ?? [],
+        ...(detail !== undefined ? { evidenceTotal: detail.evidence.total } : {}),
+      });
+    }
     const tips =
       detail !== undefined
         ? detail.tips.shown.map((tip) => tipText(tip, tip.onRef, detail.ref))
         : f.lead !== undefined
           ? [tipText(f.lead, f.lead.ref, f.lead.ref)]
           : [];
-    return buildSurfaceExplainPrompt({ target: overview.target, ref: f.ref, facts: detail?.facts ?? [], tips });
+    return buildSurfaceExplainPrompt({
+      target: overview.target,
+      ref: f.ref,
+      facts: detail?.facts ?? [],
+      tips,
+      ...(detail !== undefined ? { tipsTotal: detail.tips.total } : {}),
+    });
+  }
+
+  /**
+   * The footer line: the last action's miss, or — while there is none — why a
+   * read-only target shows nothing. Its rows are empty only because this version
+   * cannot read the snapshot, so the bare `0 roles · 0 functionalities …` banner
+   * never stands without that said, for as long as the overview is on screen.
+   */
+  function noticeText(): string | undefined {
+    if (notice !== undefined) return notice;
+    return overview?.readOnly === true ? READ_ONLY_NOTICE : undefined;
   }
 
   /** The whole screen, derived on demand — nothing below is stored twice: the window, the layout and the inspector's scroll all follow the size and the cursor. */
@@ -879,6 +937,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     const offset = windowStart(rows.length, cursor[screen], max);
     const cards = cardsState();
     const view = inspectorState();
+    const footer = noticeText();
     return {
       screen,
       ...(target !== undefined ? { target } : {}),
@@ -896,7 +955,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       layout: cards !== undefined ? "cards" : "outline",
       ...(cards !== undefined ? { cards } : {}),
       ...(unavailable !== undefined ? { unavailable } : {}),
-      ...(notice !== undefined ? { notice } : {}),
+      ...(footer !== undefined ? { notice: footer } : {}),
     };
   }
 

@@ -11,6 +11,8 @@
  *   its rules ride inside the prompt itself, so the agent reads them verbatim.
  * - An absent field is simply not mentioned: no `CWE:`, `Evidence:` or
  *   `Known roles:` line without a value, never an invented one.
+ * - A cap is never silent: when the input carries the exact total a list was cut
+ *   from, the prompt says how many were left out (`… +N more`).
  * - No scope rules is a fact the agent must act on, not a gap to gloss over: an
  *   empty scope means "everything" to the plugin, but not to a test — so the
  *   prompt says so and sends the agent to the analyst before anything is sent.
@@ -91,13 +93,26 @@ export interface RepeaterInput {
   target: string;
   ref: string;
   evidence: string[];
+  /** The exact number of observations the node rests on, when the rpc's cap left some out of `evidence`. */
+  evidenceTotal?: number;
 }
 
-/** The ask: open the request in a Repeater tab and send nothing — the evidence ids say which request. */
+/**
+ * `… +N more` when a cap hid `total − shown` items (the rpc lists at most ten); nothing
+ * when the total is absent or nothing is hidden — a cap is never silent, and a remainder
+ * of zero is never printed.
+ */
+const remainder = (total: number | undefined, shown: number, of = ""): string[] => {
+  const hidden = (total ?? shown) - shown;
+  return hidden > 0 ? [`… +${hidden} more${of}`] : [];
+};
+
+/** The ask: open the request in a Repeater tab and send nothing — the evidence ids say which request, and `… +N more` says when a cap left observations out of them. */
 export function buildRepeaterPrompt(input: RepeaterInput): string {
   return [
     `Open this request in a Burp Repeater tab (create_repeater_tab) for ${input.target} — ${input.ref}. Do not send.`,
     ...(input.evidence.length > 0 ? [`Evidence: ${input.evidence.join(", ")}`] : []),
+    ...remainder(input.evidenceTotal, input.evidence.length),
   ].join("\n");
 }
 
@@ -107,6 +122,8 @@ export interface SurfaceExplainInput {
   ref: string;
   facts: string[];
   tips: string[];
+  /** The exact number of the node's tips, when the rpc's cap left some out of `tips`. */
+  tipsTotal?: number;
 }
 
 /**
@@ -114,13 +131,16 @@ export interface SurfaceExplainInput {
  * the node, then the ask — the route injects this as the whole prompt, so the
  * instruction rides inside it, and "do not send anything" with it: explaining is a
  * read, never a test — then only what exists: the facts verbatim, and a tips block
- * only when there is a tip to list.
+ * when there is a tip to list. A cap that hid tips is not silence: the block then
+ * says how many, and still stands when every tip was hidden — by omission the
+ * prompt would say there are none.
  */
 export function buildSurfaceExplainPrompt(input: SurfaceExplainInput): string {
+  const more = remainder(input.tipsTotal, input.tips.length, " tips");
   return [
     `[surface focus: ${input.target} — ${input.ref}]`,
     "Explain in ONE short paragraph what this node is and what its tips mean; do not send anything.",
     ...input.facts,
-    ...(input.tips.length > 0 ? ["Tips:", ...bullets(input.tips)] : []),
+    ...(input.tips.length > 0 || more.length > 0 ? ["Tips:", ...bullets(input.tips), ...more] : []),
   ].join("\n");
 }
