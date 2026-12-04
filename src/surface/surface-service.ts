@@ -46,7 +46,8 @@ export function readOnlyNote(handle: Pick<SurfaceHandle, "readOnly">): string {
 }
 
 export interface SurfaceService {
-  /** normalizeTarget(input); storage read-through; creates an empty store on miss. */
+  /** normalizeTarget(input); storage read-through; creates an empty store on miss. Overlapping
+   *  calls share one load — every caller of a target holds the same store. */
   get(target: string): Promise<SurfaceHandle>;
   /** Cached targets UNION index key targets (sorted). */
   list(): Promise<string[]>;
@@ -54,7 +55,10 @@ export interface SurfaceService {
 }
 
 export function createSurfaceService(storage?: PluginStorage): SurfaceService {
-  const handles = new Map<string, SurfaceHandle>();
+  /** One load per target. The map holds the load's promise, so callers that arrive while it is
+   *  in flight share it: two stores for one target would let the next save through the cached
+   *  one overwrite an ingest acknowledged on the other. */
+  const loads = new Map<string, Promise<SurfaceHandle>>();
 
   async function readIndex(): Promise<string[]> {
     if (!storage) return [];
@@ -78,63 +82,70 @@ export function createSurfaceService(storage?: PluginStorage): SurfaceService {
     }
   }
 
+  /** The target's handle: empty on a miss, restored from its snapshot on a hit, read-only on a
+   *  snapshot this version must not replace. Never rejects — a storage error is caught here and
+   *  answered with an empty store, so the cached promise is never a rejected one. */
+  async function load(target: string): Promise<SurfaceHandle> {
+    let store: SurfaceStore = createSurfaceStore(target);
+    let newerVersion: number | undefined;
+    if (storage) {
+      try {
+        const raw = await storage.get(surfaceStorageKey(target));
+        if (typeof raw === "string") {
+          const snap = JSON.parse(raw) as StoredSnapshot;
+          const v = snap?.v;
+          if (typeof v === "number" && v > SNAPSHOT_VERSION) {
+            // not this version's to read, and not its to replace — whatever
+            // target the file names: the store stays empty, the handle read-only
+            newerVersion = v;
+          } else if ((v === 1 || v === SNAPSHOT_VERSION) && snap.target === target) {
+            store = restoreSurfaceStore(snap); // a v1 snapshot is converted here, in memory
+          }
+          // any other v, or another target's snapshot: start empty, as today
+        }
+      } catch {
+        // corrupted snapshot — start empty; in-memory stays the truth
+      }
+    }
+
+    const readOnly = newerVersion !== undefined;
+    return {
+      target,
+      store,
+      readOnly,
+      newerVersion,
+      async save(): Promise<boolean> {
+        if (readOnly) return false; // a newer closegraph's snapshot is never replaced
+        if (!storage) return false;
+        try {
+          await storage.set(surfaceStorageKey(target), JSON.stringify(store.toSnapshot()));
+        } catch {
+          return false;
+        }
+        const targets = new Set([...(await readIndex()), target]);
+        return writeIndex([...targets]);
+      },
+    };
+  }
+
   return {
     async get(input: string): Promise<SurfaceHandle> {
       const target = normalizeTarget(input);
-      const cached = handles.get(target);
-      if (cached) return cached;
-
-      let store: SurfaceStore = createSurfaceStore(target);
-      let newerVersion: number | undefined;
-      if (storage) {
-        try {
-          const raw = await storage.get(surfaceStorageKey(target));
-          if (typeof raw === "string") {
-            const snap = JSON.parse(raw) as StoredSnapshot;
-            const v = snap?.v;
-            if (typeof v === "number" && v > SNAPSHOT_VERSION) {
-              // not this version's to read, and not its to replace — whatever
-              // target the file names: the store stays empty, the handle read-only
-              newerVersion = v;
-            } else if ((v === 1 || v === SNAPSHOT_VERSION) && snap.target === target) {
-              store = restoreSurfaceStore(snap); // a v1 snapshot is converted here, in memory
-            }
-            // any other v, or another target's snapshot: start empty, as today
-          }
-        } catch {
-          // corrupted snapshot — start empty; in-memory stays the truth
-        }
+      let pending = loads.get(target);
+      if (pending === undefined) {
+        pending = load(target);
+        loads.set(target, pending); // assigned before the first await of the caller: in-flight callers share it
       }
-
-      const readOnly = newerVersion !== undefined;
-      const handle: SurfaceHandle = {
-        target,
-        store,
-        readOnly,
-        newerVersion,
-        async save(): Promise<boolean> {
-          if (readOnly) return false; // a newer closegraph's snapshot is never replaced
-          if (!storage) return false;
-          try {
-            await storage.set(surfaceStorageKey(target), JSON.stringify(store.toSnapshot()));
-          } catch {
-            return false;
-          }
-          const targets = new Set([...(await readIndex()), target]);
-          return writeIndex([...targets]);
-        },
-      };
-      handles.set(target, handle);
-      return handle;
+      return pending;
     },
 
     async list(): Promise<string[]> {
-      return [...new Set([...handles.keys(), ...(await readIndex())])].sort();
+      return [...new Set([...loads.keys(), ...(await readIndex())])].sort();
     },
 
     invalidate(target?: string): void {
-      if (target === undefined) handles.clear();
-      else handles.delete(normalizeTarget(target));
+      if (target === undefined) loads.clear();
+      else loads.delete(normalizeTarget(target));
     },
   };
 }
