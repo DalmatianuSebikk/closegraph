@@ -218,7 +218,7 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
                 type: "object",
                 properties: {
                   name: { type: "string", description: "functionality name" },
-                  pageUrl: { type: "string" },
+                  pageUrl: { type: "string", description: "the functionality's page url — names which one when two pages use the same name" },
                   roles: { type: "array", items: { type: "string" }, minItems: 1 },
                   because: { type: "string" },
                   provenance: { type: "string", enum: ["declared", "agent-inferred"] },

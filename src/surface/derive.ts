@@ -516,7 +516,11 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
   for (const claim of input.claims?.access ?? []) {
     const storedIds = admitEvidence("access", claim.name, claim.evidence);
     if (storedIds === undefined) continue;
-    const fns = store.nodesOf("Functionality").filter((f) => f.name === claim.name);
+    // the name resolves within the claim's page when it names one — the same name on
+    // two pages is two functionalities; without a page the name must be unique
+    const pageRef = claim.pageUrl === undefined ? undefined : normalizePageUrl(claim.pageUrl);
+    const named = store.nodesOf("Functionality").filter((f) => f.name === claim.name);
+    const fns = pageRef === undefined ? named : named.filter((f) => f.attrs.pageRef === pageRef);
     if (fns.length === 0) {
       rejectedClaims.push({ kind: "access", name: claim.name, reason: `unknown functionality: ${claim.name}` });
       continue;
