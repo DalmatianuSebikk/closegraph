@@ -58,10 +58,11 @@ const VERDICTS_CAP = 20;
 
 /**
  * The whole-call gate, run before the store is touched in any way: duplicate
- * observation ids · a scope rule carrying a query string or fragment · a
- * response header value outside the allowlist · a blank `as.role` or role
- * name · a `rank` on a role not declared as given, or one that is not a finite
- * number · an access claim without roles · a verdict claim without ref or ruleId.
+ * observation ids · a scope rule carrying credentials, a query string or a
+ * fragment · a response header value outside the allowlist · a blank `as.role`
+ * or role name · a `rank` on a role not declared as given, or one that is not
+ * a finite number · an access claim without roles · a verdict claim without
+ * ref or ruleId.
  */
 export function validateIngest(input: IngestInput): void {
   const seenIds = new Set<string>();
@@ -70,6 +71,15 @@ export function validateIngest(input: IngestInput): void {
     seenIds.add(obs.id);
   }
   for (const rule of input.scope ?? []) {
+    // credentials in a rule's authority (`scheme://user:pw@host…`) would be stored and echoed
+    // with every scope line. Checked before the query/fragment rule, whose message echoes the
+    // rule in full; this one names the rule with the userinfo removed
+    const authority = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]*)/.exec(rule);
+    const at = authority === null ? -1 : authority[1].lastIndexOf("@");
+    if (authority !== null && at !== -1) {
+      const scheme = rule.slice(0, rule.indexOf("//")); // "https:"
+      throw new Error(`scope rule must not carry credentials: ${scheme}//${authority[1].slice(at + 1)}…`);
+    }
     if (rule.includes("?") || rule.includes("#")) {
       throw new Error(`scope rule must not contain a query string or fragment: ${rule}`);
     }

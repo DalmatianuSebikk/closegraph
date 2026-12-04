@@ -75,7 +75,7 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
       type: "object",
       properties: {
         target: { type: "string", description: "Hostname (+port when non-default) — scheme ignored" },
-        scope: { type: "array", items: { type: "string", pattern: "^[^?#]*$" }, description: "url-prefix rules; REPLACES the target's scope" },
+        scope: { type: "array", items: { type: "string", pattern: "^[^?#]*$" }, description: "url-prefix rules (scheme://host/path — no credentials, no query string or fragment); REPLACES the target's scope" },
         observations: {
           type: "array",
           minItems: 1,
