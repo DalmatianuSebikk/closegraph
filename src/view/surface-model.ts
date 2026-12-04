@@ -181,6 +181,9 @@ const HELP: { title: string; lines: string[] } = {
     "[j/k] move · [enter] open in the inspector · [space] [h/l] collapse · expand",
     "[tab] list ↔ inspector · [i] inspector · [p] palette · [r] refresh",
     "[1] outline · [2] leads · [3] matrix · [t] test the selected tip",
+    // the matrix is the one screen without an inspector beside it (the TUI keeps its whole width for the role columns)
+    "matrix: no inspector beside it · [enter] opens the row on the outline",
+    "matrix: [i] shows the inspector on the outline · [tab] does nothing",
     "[o] ops: open in Repeater · explain · custom · [esc] back · [?] help · [q] quit",
     "back: inspector → list · leads/matrix → outline · outline → targets",
     "markers  !!! role gap or confirmed · !! evidence-backed tip · ! name-based tip",

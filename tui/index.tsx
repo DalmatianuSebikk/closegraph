@@ -2281,6 +2281,36 @@ export function surfaceFooter(s: SurfaceState, hiddenColumns: number): { notice:
   }
 }
 
+/** What the route asks of the model for its picks and for the keys the matrix handles differently. */
+type SurfaceModel = Pick<ReturnType<typeof createSurfaceModel>, "state" | "dispatch" | "focusRef">
+
+/**
+ * A palette pick — by keyboard or by click — and a click on a card. The outline's row with that
+ * ref becomes the selection, from any screen. A ref the outline does not list (an endpoint under
+ * a closed page) opens in the inspector instead; where none is drawn — the matrix, which keeps
+ * the whole width for its columns — the outline is shown first, so the pick is on screen and
+ * no key ever drives an invisible panel.
+ */
+export function surfaceFocusOrOpen(m: SurfaceModel, ref: string): void {
+  if (m.focusRef(ref)) return
+  if (m.state().screen === "matrix") m.dispatch("screenOutline")
+  m.dispatch("open", ref)
+}
+
+/**
+ * `i`. Where the inspector is drawn it toggles it. The matrix draws none, so there the key does
+ * what it says — it shows the inspector, on the outline — and never turns off one that is on:
+ * on that screen the toggle would change nothing anybody could see.
+ */
+export function surfaceToggleInspector(m: SurfaceModel): void {
+  if (m.state().screen !== "matrix") {
+    m.dispatch("toggleInspector")
+    return
+  }
+  m.dispatch("screenOutline")
+  if (m.state().inspector === undefined) m.dispatch("toggleInspector")
+}
+
 /**
  * Where the surface card canvas's window starts (the IDE file view's `anchor`): its first row
  * when the canvas fits the `body` rows, else two rows above the selected card's top border —
@@ -2310,11 +2340,12 @@ export function surfaceCanvasAnchor(canvas: { rows: IdeSegment[][]; height: numb
  *   outline does not list (an endpoint under a closed page), opens the node in the inspector.
  * - `notice` is a footer line, never a toast: on a read-only target it stays as long as the screen.
  * - The inspector is not drawn on the matrix screen: its role columns need the whole width
- *   (the model never windows a row). There `tab` has nothing to cycle to and `enter` cannot
- *   open into it — enter lands on the row's outline node instead — and `i` keeps toggling the
- *   inspector the other screens show. Every row is clipped to the list's column, and a row
- *   wider than it is always said: the footer counts the columns kept beyond it
- *   (`surfaceHiddenColumns`, `surfaceFooter`).
+ *   (the model never windows a row). So no key there drives an invisible panel: `tab` has
+ *   nothing to cycle to; `enter` lands on the row's outline node; `i` shows the inspector on
+ *   the outline (`surfaceToggleInspector`); and a palette pick of a node the outline does not
+ *   list opens it on the outline too (`surfaceFocusOrOpen`). Every row is clipped to the list's
+ *   column, and a row wider than it is always said: the footer counts the columns kept beyond
+ *   it (`surfaceHiddenColumns`, `surfaceFooter`).
  */
 export function SurfaceRoute(props: { target?: string }) {
   const context = usePlugin()
@@ -2346,12 +2377,14 @@ export function SurfaceRoute(props: { target?: string }) {
   const settle = () => {
     void model().whenSettled().then(sync, sync)
   }
-  /** One model action: the screen repaints at once, and again if the action started a load. */
-  const act = (action: SurfaceAction, ref?: string): void => {
-    model().dispatch(action, ref)
+  /** A few model steps as one action: the screen repaints at once, and again if a load started. */
+  const run = (steps: () => void): void => {
+    steps()
     sync()
     settle()
   }
+  /** One model action. */
+  const act = (action: SurfaceAction, ref?: string): void => run(() => model().dispatch(action, ref))
 
   onMount(() => {
     const d = dims()
@@ -2375,15 +2408,8 @@ export function SurfaceRoute(props: { target?: string }) {
     void palette.open().then(syncPalette, syncPalette)
   }
 
-  /** A palette pick, and a click on a card: the outline's row with that ref becomes the selection; a ref the outline does not list opens in the inspector instead. */
-  function focusOrOpen(ref: string): void {
-    if (model().focusRef(ref)) {
-      sync()
-      settle() // a shown inspector follows the selection
-      return
-    }
-    act("open", ref)
-  }
+  /** A palette pick — by keyboard or by click — and a click on a card: `surfaceFocusOrOpen`. */
+  const focusOrOpen = (ref: string): void => run(() => surfaceFocusOrOpen(model(), ref))
 
   /**
    * enter. Where the inspector is shown the model opens the row into it. The matrix shows none
@@ -2521,6 +2547,10 @@ export function SurfaceRoute(props: { target?: string }) {
       case "cyclePanel":
         // the matrix draws no inspector: the keys would go somewhere invisible
         if (model().state().screen !== "matrix") act("cyclePanel")
+        break
+      case "toggleInspector":
+        // …and there `i` shows it, on the outline (`surfaceToggleInspector`)
+        run(() => surfaceToggleInspector(model()))
         break
       case "testTip": {
         act(action)
