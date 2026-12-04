@@ -275,17 +275,15 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
       // roles over the per-target cap are rejected by deriveIngest once the target's
       // existing roles are known — with the message that names them (design §7.2)
 
-      let knownTarget: boolean | undefined; // set once the target normalizes AND list() has been read
+      let target: string | undefined; // set once the target normalizes — an invalid one has no cache entry to drop
       try {
-        const target = normalizeTarget(input.target); // throws on invalid target
+        target = normalizeTarget(input.target); // throws on invalid target
         // the input-shaped gate (duplicate ids, scope rule, header allowlist,
         // role names, ranks, claim shape) runs before any handle exists
         validateIngest(input);
-        // a target not in list() yet would be CREATED (cached) by the get below —
-        // remember that so a rejected batch cannot ghost into list(). A list() that
-        // fails (an unreadable index) is no verdict on the target: unknown, treated
-        // like a target not listed yet — the ingest itself needs no index to apply
-        knownTarget = await surface.list().then((targets) => targets.includes(target), () => false);
+        // A target not ingested yet gets an empty handle here, cached by get(); the
+        // catch below drops it again, so a rejected batch cannot ghost into list().
+        // No index is read: the ingest needs none to apply.
         const handle = await surface.get(target);
         // a snapshot written by a newer closegraph is never replaced: refuse
         // before anything is derived, so nothing is applied and nothing saved
@@ -294,9 +292,12 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
         await handle.save(); // best-effort; in-memory stays the truth
         return { content: renderSummary(result), metadata: { result } };
       } catch (error) {
-        // invalid target / duplicate ids / target mismatch / roles cap — nothing
-        // was applied; drop a cache entry this call created (storage was never written)
-        if (knownTarget === false) surface.invalidate(input.target);
+        // invalid target / duplicate ids / target mismatch / roles cap — or a throw
+        // after setScope / nextBatch already ran: nothing is applied, and nothing is
+        // trusted to be. A throw comes before the save, so storage still holds the
+        // last good snapshot: drop the cached handle, and the next read reloads that
+        // instead of a mutated store
+        if (target !== undefined) surface.invalidate(target);
         return { content: `surface ingest: ${error instanceof Error ? error.message : String(error)}` };
       }
     },
