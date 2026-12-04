@@ -42,6 +42,7 @@ import type {
 import { intendedLine } from "../surface/render.js";
 import { buildRepeaterPrompt, buildSurfaceExplainPrompt, buildTestTipPrompt, type TestTipInput } from "./surface-agent.js";
 import { IDE_THEME } from "./ide-theme.js";
+import type { PaletteSearchLike } from "./palette-model.js";
 
 export type SurfaceScreen = "targets" | "outline" | "leads" | "matrix";
 
@@ -81,8 +82,11 @@ export interface SurfaceDeps {
   overview(target: string): Promise<SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload>;
   page(target: string, ref: string): Promise<SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload>;
   detail(target: string, ref: string): Promise<SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload>;
-  /** The palette's search. The route wires it into the shared palette model (`createPaletteModel`) itself; this model keeps no palette state and never calls it. */
-  palette(target: string, query: string, limit: number): Promise<SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload>;
+  /**
+   * The palette's search. The route wires it into the shared palette model (`createPaletteModel`) itself; this model keeps no palette state and never calls it.
+   * It admits `PaletteSearchLike` too: the palette bridge maps the rpc's answer into the palette model's shape (a miss becoming an empty match list).
+   */
+  palette(target: string, query: string, limit: number): Promise<SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload | PaletteSearchLike>;
 }
 
 export interface SurfaceRow {
@@ -756,6 +760,43 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     void track(loadDetail(ref), "detail");
   }
 
+  /**
+   * The outline's items, built aside. `buildOutline` writes the screen's own `items`
+   * and `rows`, so they are swapped out for the build and returned untouched: a
+   * lookup in the outline answers without changing what the screen shows.
+   */
+  function outlineItems(ov: SurfaceOverviewPayload): Item[] {
+    const current = { items, rows };
+    items = [];
+    rows = [];
+    buildOutline(ov);
+    const built = items;
+    items = current.items;
+    rows = current.rows;
+    return built;
+  }
+
+  /**
+   * A palette pick's other half: the outline's first row with that ref becomes the
+   * selection — from any screen, the window following it, the keys back in the list.
+   * `false` when no row of the outline carries the ref (an endpoint under a closed
+   * page, or no target open): nothing changes, and the caller opens the node in the
+   * inspector instead. A shown inspector follows, as it follows any moved selection.
+   */
+  function focusRef(ref: string): boolean {
+    if (overview === undefined) return false;
+    const at = outlineItems(overview).findIndex((item) => rowRef(item) === ref);
+    if (at < 0) return false;
+    cursor.outline = at;
+    if (screen === "outline") {
+      panel = "list";
+      followInspector();
+    } else {
+      showScreen("outline"); // the keys return to the list there, and the inspector follows
+    }
+    return true;
+  }
+
   /** 1/2/3 — another view of the same overview. The keys return to the list; a shown inspector follows the screen's own cursor. */
   function showScreen(next: "outline" | "leads" | "matrix"): void {
     if (overview === undefined || screen === next) return;
@@ -979,6 +1020,9 @@ export function createSurfaceModel(deps: SurfaceDeps) {
 
     /** Opens a target's outline from anywhere — the deep link (`/surface <target>`) and the picker's enter. */
     openTarget,
+
+    /** A palette pick lands on the outline's row with that ref, from any screen; `false` when it is not on the outline — the caller then opens it with `dispatch("open", ref)`. */
+    focusRef,
 
     testTipPrompt,
     opsPrompt,

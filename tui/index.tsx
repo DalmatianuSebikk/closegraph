@@ -6,7 +6,7 @@ import { createFileMapModel, RISK_SHADING, type FileMapState } from "../src/view
 import { createSymbolViewModel, SYMBOL_VIEW_KEYMAP, type SymbolViewState } from "../src/view/symbol-view-model.js"
 import { createDetailModel, DETAIL_KEYMAP, type DetailState } from "../src/view/detail-model.js"
 import { createEgoModel, EGO_KEYMAP, type EgoState } from "../src/view/ego-model.js"
-import { createPaletteModel, PALETTE_KEYMAP, type PaletteState } from "../src/view/palette-model.js"
+import { createPaletteModel, PALETTE_KEYMAP, type PaletteSearchLike, type PaletteState } from "../src/view/palette-model.js"
 import {
   createIdeModel,
   IDE_KEYMAP,
@@ -39,6 +39,12 @@ import type {
   EgoGraphPayload,
   EgoSourcePayload,
   UnavailablePayload,
+  SurfaceTargetsPayload,
+  SurfaceOverviewPayload,
+  SurfacePagePayload,
+  SurfaceDetailPayload,
+  SurfacePalettePayload,
+  SurfaceNotFoundPayload,
 } from "../rpc/index.js"
 import type { SourceWindowState } from "../src/view/source-window-model.js"
 
@@ -150,6 +156,81 @@ function fileSourceViaRpc(
     try {
       const result = await client.rpc.call({ rpcID: "closegraph", method: "fileSource", input: { ...input, root } })
       return result.output as FileSourcePayload
+    } catch (err) {
+      return unavailable(err)
+    }
+  }
+}
+
+// ---- the surface (design §7.9). No `root` rides along: unlike the graph methods above,
+// every surface input is a closed object without one. And a miss or a failure comes back
+// as a typed payload the surface model reads itself (SurfaceNotFoundPayload /
+// UnavailablePayload); only a call the bridge itself throws turns into `unavailable(err)`.
+// Each bridge binds its context (the client, and the target where there is one) and returns
+// the async function its consumer calls — the model's `SurfaceDeps`, or for the palette the
+// shared palette model, whose search has no target to pass. Exported for tests/view/surface-bridges.test.ts.
+
+export function surfaceTargetsViaRpc(client: Client): () => Promise<SurfaceTargetsPayload | UnavailablePayload> {
+  return async () => {
+    try {
+      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfaceTargets", input: {} })
+      return result.output as SurfaceTargetsPayload | UnavailablePayload
+    } catch (err) {
+      return unavailable(err)
+    }
+  }
+}
+
+export function surfaceOverviewViaRpc(
+  client: Client,
+  target: string,
+): () => Promise<SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload> {
+  return async () => {
+    try {
+      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfaceOverview", input: { target } })
+      return result.output as SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload
+    } catch (err) {
+      return unavailable(err)
+    }
+  }
+}
+
+export function surfacePageViaRpc(
+  client: Client,
+  target: string,
+): (ref: string) => Promise<SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload> {
+  return async (ref: string) => {
+    try {
+      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfacePage", input: { target, ref } })
+      return result.output as SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload
+    } catch (err) {
+      return unavailable(err)
+    }
+  }
+}
+
+export function surfaceDetailViaRpc(
+  client: Client,
+  target: string,
+): (ref: string) => Promise<SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload> {
+  return async (ref: string) => {
+    try {
+      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfaceDetail", input: { target, ref } })
+      return result.output as SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload
+    } catch (err) {
+      return unavailable(err)
+    }
+  }
+}
+
+/** The surface palette as the shared palette model reads a search: the matches as `PaletteSearchLike` (its exact `total` has no place there), a miss as an empty match list — only an unavailable answer is a failure. */
+export function surfacePaletteViaRpc(client: Client, target: string): (query: string, limit: number) => Promise<PaletteSearchLike> {
+  return async (query: string, limit: number) => {
+    try {
+      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfacePalette", input: { target, query, limit } })
+      const payload = result.output as SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload
+      if ("error" in payload) return payload.error === "unavailable" ? payload : { matches: [], source: "built" }
+      return { matches: payload.matches, source: "built" }
     } catch (err) {
       return unavailable(err)
     }
