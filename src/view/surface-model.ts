@@ -1,0 +1,931 @@
+/**
+ * Surface view model (design §7.9): the PURE state machine the /surface route drives.
+ * Four screens over the five surface rpc payloads — the target picker, the outline
+ * (pages › functionalities › endpoints, expand/collapse), the leads in tip order and
+ * the functionality × role matrix — plus the lazy inspector, list windowing, and the
+ * inputs of the prompts the route hands the agent (surface-agent.ts builds them).
+ * No OpenTUI import; the rpc is reached only through `SurfaceDeps`, and nothing is
+ * ever sent to a target from here: like the sibling models it reduces payloads and
+ * key events to renderable state.
+ *
+ * Honesty rulings pinned here:
+ * - `total` is the unwindowed row count and `rows` its window (`windowOffset` is the
+ *   index of rows[0]); `selected` is absolute, so a cap is never hidden by scrolling.
+ * - The inspector prints every cap as `… +N more` off the exact total, a missing note
+ *   as `—`, and an out-of-scope node says so — and never becomes a tip to test.
+ * - A failure is state, never a throw: unavailable lands in `unavailable`, a miss in
+ *   `notice` (the inspector shows its own).
+ * - A response for a screen that is no longer current is dropped: `loadSeq` guards the
+ *   target screens, `detailSeq` the inspector (two quick opens land on the last asked).
+ *   `whenSettled()` waits only for the loads that can still land.
+ * - The inspector loads lazily: on `open`, and only while it is shown does a moved
+ *   selection load — never on an arrow key with the inspector hidden.
+ * - A tip's evidence is never padded: neither a lead row nor a detail's tip row carries
+ *   the ids a tip rests on, so a test-tip prompt built here cites none.
+ */
+import type {
+  SurfaceDetailPayload,
+  SurfaceFunctionalityRow,
+  SurfaceLead,
+  SurfaceMarker,
+  SurfaceNotFoundPayload,
+  SurfaceOverviewPayload,
+  SurfacePagePayload,
+  SurfacePalettePayload,
+  SurfaceTargetRow,
+  SurfaceTargetsPayload,
+  SurfaceTipRow,
+  UnavailablePayload,
+} from "../../rpc/index.js";
+import { intendedLine } from "../surface/render.js";
+import { buildRepeaterPrompt, buildSurfaceExplainPrompt, buildTestTipPrompt, type TestTipInput } from "./surface-agent.js";
+import { IDE_THEME } from "./ide-theme.js";
+
+export type SurfaceScreen = "targets" | "outline" | "leads" | "matrix";
+
+export type SurfaceAction =
+  | "up" | "down" | "left" | "right" | "open" | "expand" | "cyclePanel" | "toggleInspector" | "palette"
+  | "screenOutline" | "screenLeads" | "screenMatrix" | "testTip" | "ops" | "refresh" | "help" | "back" | "quit";
+
+/**
+ * The surface's keys — the IDE's wherever the meaning matches. `palette`, `testTip`
+ * and `quit` are the route's to act on; `dispatch` accepts them so that one keymap
+ * covers the whole screen.
+ */
+export const SURFACE_KEYMAP: Record<SurfaceAction, string[]> = {
+  up: ["up", "k"],
+  down: ["down", "j"],
+  left: ["left", "h"],
+  right: ["right", "l"],
+  open: ["enter", "return"],
+  expand: ["space"],
+  cyclePanel: ["tab"],
+  toggleInspector: ["i"],
+  palette: ["p"],
+  screenOutline: ["1"],
+  screenLeads: ["2"],
+  screenMatrix: ["3"],
+  testTip: ["t"],
+  ops: ["o"],
+  refresh: ["r"],
+  help: ["?"],
+  back: ["escape", "esc"],
+  quit: ["q"],
+};
+
+/** What the model reads. Every failure is a typed payload, as the surface rpc handlers answer. */
+export interface SurfaceDeps {
+  targets(): Promise<SurfaceTargetsPayload | UnavailablePayload>;
+  overview(target: string): Promise<SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload>;
+  page(target: string, ref: string): Promise<SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload>;
+  detail(target: string, ref: string): Promise<SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload>;
+  /** The palette's search. The route wires it into the shared palette model (`createPaletteModel`) itself; this model keeps no palette state and never calls it. */
+  palette(target: string, query: string, limit: number): Promise<SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload>;
+}
+
+export interface SurfaceRow {
+  /** The ref `surfaceDetail` opens for this row; absent on a target row and the matrix header. */
+  ref?: string;
+  text: string;
+  marker?: SurfaceMarker;
+  /** Out of scope: recorded, never a lead to test. */
+  dim?: boolean;
+  /** Outline: 0 page · 1 functionality · 2 endpoint; 0 everywhere else. */
+  depth: number;
+  expandable?: boolean;
+  expanded?: boolean;
+}
+
+export interface SurfaceState {
+  screen: SurfaceScreen;
+  /** The open target; absent on the target picker. */
+  target?: string;
+  title: string;
+  /** The header's counts line. */
+  banner: string;
+  /** The window of rows starting at `windowOffset`. */
+  rows: SurfaceRow[];
+  /** Absolute index into the unwindowed rows — the highlighted row is `rows[selected - windowOffset]`. */
+  selected: number;
+  windowOffset: number;
+  /** The row count before windowing. */
+  total: number;
+  /** The panel that owns the keys. */
+  panel: "list" | "inspector";
+  panelIndex: 0 | 1;
+  /** All the inspector's lines; the route shows `lines.slice(scroll, scroll + height)`. */
+  inspector?: { title: string; lines: { text: string; ref?: string; dim?: boolean }[]; scroll: number; height: number };
+  help?: { title: string; lines: string[] };
+  opsOpen?: boolean;
+  /** `cards` while the outline shows an open page wide enough for its cards. */
+  layout: "cards" | "outline";
+  cards?: { page: SurfacePagePayload; selectedRef?: string };
+  unavailable?: string;
+  /** A footer line: the last action's miss. */
+  notice?: string;
+}
+
+/**
+ * The surface's own marker → colour, never the graph's `markerBucket` (there `!` is
+ * the medium bucket and `!!` warns): `!!!` an open role gap or a confirmed tip is
+ * riskHigh, `!!` an evidence-backed tip is riskMedium, `!` a name-based tip is amber,
+ * `` nothing open — or no marker at all — is plain text.
+ */
+export function markerColor(marker: SurfaceMarker | undefined): string {
+  if (marker === "!!!") return IDE_THEME.riskHigh;
+  if (marker === "!!") return IDE_THEME.riskMedium;
+  if (marker === "!") return IDE_THEME.amber;
+  return IDE_THEME.text;
+}
+
+/** Terminal rows the route's chrome takes before the list: the title, the banner, the footer. */
+const CHROME_ROWS = 4;
+/** The inspector panel's two border rows (tui's PanelBox draws its title inside the top one). */
+const INSPECTOR_BORDER_ROWS = 2;
+/** Narrowest terminal that draws the open page as cards; below it the outline list stays. */
+const CARDS_MIN_WIDTH = 80;
+/** Evidence ids the inspector lists; the exact remainder is counted below them. */
+const EVIDENCE_SHOWN = 10;
+/** The narrowest role column of the matrix. */
+const MIN_ROLE_WIDTH = 6;
+/** The matrix's top-left cell. The first column fits it as well as the widest name, plus the gutter. */
+const MATRIX_CORNER = "Functionality";
+const OUT_OF_SCOPE = " (out of scope)";
+/** An empty picker is a fact about the store, never a silent blank screen. */
+const NO_TARGETS = "no targets recorded yet";
+
+const DEFAULT_DIMS = { width: 80, height: 24 };
+
+const HELP: { title: string; lines: string[] } = {
+  title: "SURFACE KEYS",
+  lines: [
+    "[j/k] move · [enter] open in the inspector · [space] [h/l] collapse · expand",
+    "[tab] list ↔ inspector · [i] inspector · [p] palette · [r] refresh",
+    "[1] outline · [2] leads · [3] matrix · [t] test the selected tip",
+    "[o] ops: open in Repeater · explain · custom · [esc] back · [?] help · [q] quit",
+    "back: inspector → list · leads/matrix → outline · outline → targets",
+    "markers  !!! role gap or confirmed · !! evidence-backed tip · ! name-based tip",
+    "cells  ok · denied · ~ partial · ? = never exercised as that role, not an error",
+    "… +N more = capped, N exact · — = nothing recorded · dim = out of scope",
+  ],
+};
+
+/** One list row and what it was built from: what `open` follows, what `expand` folds, and which page a row sits under. */
+type Item =
+  | { kind: "target"; target: string }
+  | { kind: "header" }
+  | { kind: "page"; ref: string }
+  | { kind: "functionality"; ref: string; pageRef: string }
+  | { kind: "endpoint"; ref: string; pageRef: string }
+  | { kind: "lead"; ref: string; lead: SurfaceLead };
+
+/** The inspector's content for the last ref it was asked for. */
+type InspectorData =
+  | { ref: string; status: "loading" }
+  | { ref: string; status: "error"; message: string }
+  | { ref: string; status: "ready"; payload: SurfaceDetailPayload };
+
+type InspectorLine = { text: string; ref?: string; dim?: boolean };
+
+/** What the agent prompts are about: a node by ref, with its detail when loaded and its lead when the analyst picked one. */
+interface Focus {
+  ref: string;
+  detail?: SurfaceDetailPayload;
+  lead?: SurfaceLead;
+}
+
+/**
+ * A load in flight, with the counters it started under. One that a newer screen or
+ * inspector load has superseded can no longer land (its answer is dropped), so
+ * `whenSettled()` does not wait for it — a slow `surfaceTargets` never holds back the
+ * repaint of a deep-linked target whose own overview is already on screen.
+ */
+interface Flight {
+  promise: Promise<void>;
+  kind: "screen" | "page" | "detail";
+  seq: number;
+  detail: number;
+}
+
+/** The ref a row opens with `surfaceDetail` — absent for a target row and the matrix header, which are no node. */
+function rowRef(item: Item | undefined): string | undefined {
+  if (item === undefined || item.kind === "target" || item.kind === "header") return undefined;
+  return item.ref;
+}
+
+/** A row's text with the scope flag said out loud: an out-of-scope row is dimmed and says so. */
+function scoped(text: string, outOfScope: boolean): { text: string; dim?: boolean } {
+  return outOfScope ? { text: `${text}${OUT_OF_SCOPE}`, dim: true } : { text };
+}
+
+/** ` [on <ref>]` when a tip or a verdict sits on another node than the one inspected: a functionality rolls up its endpoints', and each says which — the query tool's own convention. Nothing on the node's own. */
+const onSuffix = (onRef: string, inspected: string): string => (onRef === inspected ? "" : ` [on ${onRef}]`);
+
+/** `<marker> <technique> — <why>`, as the inspector and the explain prompt show a tip. */
+function tipText(tip: Pick<SurfaceTipRow, "marker" | "technique" | "why">, onRef: string, inspected: string): string {
+  return `${tip.marker} ${tip.technique} — ${tip.why}${onSuffix(onRef, inspected)}`;
+}
+
+/** One lead or tip row as the prompt's input — the fields the two row kinds share; the subject is passed in, since a lead names it `ref` and a detail's tip `onRef`. */
+function tipInput(base: Pick<TestTipInput, "target" | "scope" | "roles" | "evidence">, tip: SurfaceLead | SurfaceTipRow, ref: string): TestTipInput {
+  return {
+    ...base,
+    ref,
+    technique: tip.technique,
+    why: tip.why,
+    try: tip.try,
+    ...(tip.cwe === undefined ? {} : { cwe: tip.cwe }),
+    stateChanging: tip.stateChanging,
+    needsGoAhead: tip.needsGoAhead,
+  };
+}
+
+/** A ref the page or detail rpc could not open — a bare path that matched several endpoints names them. */
+function refMiss(ref: string, miss: SurfaceNotFoundPayload): string {
+  return miss.ambiguous.length > 0 ? `ambiguous: ${ref} — did you mean ${miss.ambiguous.join(", ")}` : `not found: ${ref}`;
+}
+
+/** A target the overview rpc does not know — it names the targets that do exist. */
+function targetMiss(target: string, miss: SurfaceNotFoundPayload): string {
+  return miss.suggestions.length > 0 ? `unknown target: ${target} — targets: ${miss.suggestions.join(", ")}` : `unknown target: ${target}`;
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Untested, or tested without an answer — the tips engine's own definition of an open tip. */
+function isOpenTip(tip: Pick<SurfaceTipRow, "outcome">): boolean {
+  return tip.outcome === undefined || tip.outcome === "inconclusive";
+}
+
+export function createSurfaceModel(deps: SurfaceDeps) {
+  let dims = { ...DEFAULT_DIMS };
+  let screen: SurfaceScreen = "targets";
+  let target: string | undefined;
+  let targetsLoaded = false;
+  let targetRows: SurfaceTargetRow[] = [];
+  let overview: SurfaceOverviewPayload | undefined;
+  /** Open pages by ref; `pages` holds the payload each one loaded (a refresh fetches them again). */
+  const expandedPages = new Set<string>();
+  const loadingPages = new Set<string>();
+  const pages = new Map<string, SurfacePagePayload>();
+  /** Functionalities whose endpoint rows are folded away while their page is open. */
+  const folded = new Set<string>();
+  let items: Item[] = [];
+  let rows: SurfaceRow[] = [];
+  /** Each screen keeps its own cursor — an absolute index into that screen's rows. */
+  const cursor: Record<SurfaceScreen, number> = { targets: 0, outline: 0, leads: 0, matrix: 0 };
+  let panel: "list" | "inspector" = "list";
+  /** False until the analyst opens the inspector: until then a moved selection loads nothing. */
+  let inspectorShown = false;
+  let inspector: InspectorData | undefined;
+  let inspScroll = 0;
+  let helpOpen = false;
+  let opsOpen = false;
+  let unavailable: string | undefined;
+  let notice: string | undefined;
+  /** Screen loads (the targets, a target's overview) bump this: a page or detail answer from a screen left behind is dropped. */
+  let loadSeq = 0;
+  /** Every inspector load bumps this — two quick opens land on the last one asked for. */
+  let detailSeq = 0;
+  const inFlight = new Set<Flight>();
+
+  const maxRows = (): number => Math.max(1, dims.height - CHROME_ROWS);
+  const selectedItem = (): Item | undefined => items[cursor[screen]];
+
+  function add(item: Item, row: SurfaceRow): void {
+    items.push(item);
+    rows.push(row);
+  }
+
+  /** `<target> — <endpoints> endpoints, <functionalities> functionalities, <pages> pages, last ingest <time | never>`; a read-only target's zeros are not real, so it says so. */
+  function targetText(t: SurfaceTargetRow): string {
+    const readOnly = t.readOnly === true ? " (read-only)" : "";
+    return `${t.target} — ${t.endpoints} endpoints, ${t.functionalities} functionalities, ${t.pages} pages, last ingest ${t.lastIngest ?? "never"}${readOnly}`;
+  }
+
+  /** The outline: each page row, then its functionalities in the overview's order, then — once the page is open and the functionality unfolded — the endpoints the page payload lists under it. */
+  function buildOutline(ov: SurfaceOverviewPayload): void {
+    const byPage = new Map<string, SurfaceFunctionalityRow[]>();
+    for (const fn of ov.functionalities) {
+      const group = byPage.get(fn.pageRef);
+      if (group === undefined) byPage.set(fn.pageRef, [fn]);
+      else group.push(fn);
+    }
+    for (const page of ov.pages) {
+      const open = expandedPages.has(page.ref) ? pages.get(page.ref) : undefined;
+      add(
+        { kind: "page", ref: page.ref },
+        {
+          ref: page.ref,
+          depth: 0,
+          marker: page.marker,
+          expandable: true,
+          expanded: expandedPages.has(page.ref), // open — its rows are there once the payload is (a refresh reloads it)
+          ...scoped(`${page.name} — ${page.url} · ${page.functionalities} functionalities · ${page.endpoints} endpoints`, page.outOfScope),
+        },
+      );
+      for (const fn of byPage.get(page.ref) ?? []) {
+        const card = open?.functionalities.find((f) => f.ref === fn.ref);
+        const foldable = card !== undefined && card.endpoints.length > 0;
+        const unfolded = foldable && !folded.has(fn.ref);
+        add(
+          { kind: "functionality", ref: fn.ref, pageRef: page.ref },
+          { ref: fn.ref, depth: 1, marker: fn.marker, expandable: foldable, expanded: unfolded, ...scoped(`${fn.name} — ${card?.description ?? "—"}`, fn.outOfScope) },
+        );
+        if (!unfolded || card === undefined) continue;
+        for (const endpoint of card.endpoints) {
+          const params = endpoint.params.length === 0 ? "no params" : endpoint.params.map((p) => p.name).join(", ");
+          add(
+            { kind: "endpoint", ref: endpoint.ref, pageRef: page.ref },
+            { ref: endpoint.ref, depth: 2, marker: endpoint.marker, ...scoped(`${endpoint.method} ${endpoint.path} — ${params} — ${endpoint.roles}`, endpoint.outOfScope) },
+          );
+        }
+      }
+    }
+  }
+
+  /** The leads exactly as the payload lists them — tip order, never re-sorted, never capped here (the list windows). */
+  function buildLeads(ov: SurfaceOverviewPayload): void {
+    for (const lead of ov.leads) {
+      add({ kind: "lead", ref: lead.ref, lead }, { ref: lead.ref, depth: 0, marker: lead.marker, text: `${lead.ref} — ${lead.technique} (${lead.ruleId})` });
+    }
+  }
+
+  /** `Functionality` over every role, then one row per functionality with its cell per role; a role the row has no cell for reads `?` — never exercised as that role. */
+  function buildMatrix(ov: SurfaceOverviewPayload): void {
+    const nameWidth = Math.max(MATRIX_CORNER.length, ...ov.functionalities.map((fn) => fn.name.length)) + 2;
+    const roleWidth = Math.max(MIN_ROLE_WIDTH, ...ov.roles.map((role) => role.name.length + 2));
+    const cells = (fn: SurfaceFunctionalityRow): string =>
+      ov.roles.map((role) => (fn.matrix.find((cell) => cell.role === role.name)?.cell ?? "?").padEnd(roleWidth)).join("");
+    add({ kind: "header" }, { text: MATRIX_CORNER.padEnd(nameWidth) + ov.roles.map((role) => role.name.padEnd(roleWidth)).join(""), depth: 0 });
+    for (const fn of ov.functionalities) {
+      add(
+        { kind: "functionality", ref: fn.ref, pageRef: fn.pageRef },
+        { ref: fn.ref, depth: 0, marker: fn.marker, ...scoped(`${fn.name.padEnd(nameWidth)}${cells(fn)}`, fn.outOfScope) },
+      );
+    }
+  }
+
+  /** Rebuilds the current screen's rows from the payloads on hand. */
+  function rebuild(): void {
+    items = [];
+    rows = [];
+    if (screen === "targets") {
+      for (const t of targetRows) add({ kind: "target", target: t.target }, { text: targetText(t), depth: 0, ...(t.readOnly === true ? { dim: true } : {}) });
+    } else if (overview !== undefined) {
+      if (screen === "outline") buildOutline(overview);
+      else if (screen === "leads") buildLeads(overview);
+      else buildMatrix(overview);
+    }
+    settleCursor();
+  }
+
+  /** After the rows changed: the cursor stays on the row it was on — by `ref` when given, since a refresh may re-sort — never on the matrix header while a row follows it, and always inside the list. */
+  function settleCursor(ref?: string): void {
+    const from = cursor[screen];
+    if (ref !== undefined) {
+      let at = -1;
+      for (let i = from; i < rows.length && at < 0; i++) if (rowRef(items[i]) === ref) at = i;
+      for (let i = from - 1; i >= 0 && at < 0; i--) if (rowRef(items[i]) === ref) at = i;
+      if (at >= 0) cursor[screen] = at;
+    }
+    cursor[screen] = Math.max(0, Math.min(cursor[screen], rows.length - 1));
+    if (cursor[screen] === 0 && items[0]?.kind === "header" && rows.length > 1) cursor[screen] = 1;
+  }
+
+  /** Clamps at both ends, no wrap; the matrix header is stepped over, never landed on. */
+  function move(delta: number): void {
+    for (let next = cursor[screen] + delta; next >= 0 && next < rows.length; next += delta) {
+      if (items[next]?.kind === "header") continue;
+      cursor[screen] = next;
+      followInspector();
+      return;
+    }
+  }
+
+  /** Where the window starts so the cursor stays visible: it follows the cursor down and never scrolls past the last row. */
+  function windowStart(total: number, at: number, max: number): number {
+    return Math.max(0, Math.min(at - max + 1, total - max));
+  }
+
+  /** The open page as cards: only on the outline, only from 80 columns, and only while the cursor is on a row INSIDE an open page — on the page's own row no card would be the selection. */
+  function cardsState(): SurfaceState["cards"] {
+    const item = selectedItem();
+    if (screen !== "outline" || dims.width < CARDS_MIN_WIDTH || item === undefined || (item.kind !== "functionality" && item.kind !== "endpoint")) {
+      return undefined;
+    }
+    const page = expandedPages.has(item.pageRef) ? pages.get(item.pageRef) : undefined;
+    return page === undefined ? undefined : { page, selectedRef: item.ref };
+  }
+
+  /** The inspector, in reading order: the node's facts, who reached it, its access claim, its tips with the exact remainder counted, the verdicts, the evidence likewise, and the scope flag. */
+  function detailLines(d: SurfaceDetailPayload): InspectorLine[] {
+    const lines: InspectorLine[] = d.facts.map((text) => ({ text }));
+    if (d.rolesLine !== undefined) lines.push({ text: `roles: ${d.rolesLine}` });
+    if (d.intended !== undefined) lines.push({ text: intendedLine(d.intended) });
+    lines.push({ text: `tips (${d.tips.total})` });
+    for (const tip of d.tips.shown) lines.push({ text: tipText(tip, tip.onRef, d.ref), ref: tip.onRef });
+    const hiddenTips = d.tips.total - d.tips.shown.length;
+    if (hiddenTips > 0) lines.push({ text: `  … +${hiddenTips} more`, dim: true });
+    for (const verdict of d.verdicts) {
+      lines.push({ text: `tested: ${verdict.outcome} — ${verdict.note ?? "—"}${onSuffix(verdict.onRef, d.ref)}`, ref: verdict.onRef });
+    }
+    lines.push({ text: `evidence (${d.evidence.total})` });
+    const ids = d.evidence.ids.slice(0, EVIDENCE_SHOWN);
+    for (const id of ids) lines.push({ text: id });
+    const hiddenIds = d.evidence.total - ids.length;
+    if (hiddenIds > 0) lines.push({ text: `  … +${hiddenIds} more`, dim: true });
+    if (d.outOfScope) lines.push({ text: "out of scope", dim: true });
+    return lines;
+  }
+
+  function inspectorState(): SurfaceState["inspector"] {
+    if (!inspectorShown || inspector === undefined) return undefined;
+    const height = Math.max(1, dims.height - CHROME_ROWS - INSPECTOR_BORDER_ROWS);
+    const lines: InspectorLine[] =
+      inspector.status === "ready" ? detailLines(inspector.payload) : [{ text: inspector.status === "loading" ? "loading…" : inspector.message, dim: true }];
+    return {
+      title: inspector.status === "ready" ? `${inspector.payload.kind} ${inspector.payload.name}` : inspector.ref,
+      lines,
+      scroll: Math.max(0, Math.min(inspScroll, Math.max(0, lines.length - height))),
+      height,
+    };
+  }
+
+  function titleText(): string {
+    if (target === undefined) return "closegraph · targets";
+    return screen === "outline" ? `closegraph · ${target}` : `closegraph · ${target} · ${screen}`;
+  }
+
+  /** The header's counts line, the same on a target's three screens. */
+  function bannerText(): string {
+    if (overview === undefined) return "";
+    const c = overview.counts;
+    return `${c.roles} roles · ${c.functionalities} functionalities · ${c.endpoints} endpoints · ${c.openLeads} open leads`;
+  }
+
+  /** Counts a load as in flight until it settles. The loads never reject, so this has no failure path. */
+  function track(promise: Promise<void>, kind: Flight["kind"]): void {
+    const flight: Flight = { promise, kind, seq: loadSeq, detail: detailSeq };
+    inFlight.add(flight);
+    void promise.then(() => inFlight.delete(flight));
+  }
+
+  /** Still able to land: no newer screen load, and for the inspector no newer inspector load, has started since. */
+  function isLive(flight: Flight): boolean {
+    return flight.seq === loadSeq && (flight.kind !== "detail" || flight.detail === detailSeq);
+  }
+
+  /** The targets list — what the picker shows. A failure empties it and lands in `unavailable`. */
+  async function loadTargets(): Promise<void> {
+    const seq = ++loadSeq;
+    detailSeq++;
+    unavailable = undefined;
+    notice = undefined;
+    try {
+      const payload = await deps.targets();
+      if (seq !== loadSeq) return;
+      if ("error" in payload) {
+        targetRows = [];
+        showTargets();
+        unavailable = payload.message;
+        return;
+      }
+      targetsLoaded = true;
+      targetRows = payload.targets;
+      showTargets();
+      if (targetRows.length === 0) notice = NO_TARGETS;
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      targetRows = [];
+      showTargets();
+      unavailable = messageOf(err);
+    }
+  }
+
+  /** The target picker over what was loaded: everything of the target screen is dropped (the inspector's content with it — not the analyst's choice to show it), and the cursor returns to the target we came from while the list still has it. */
+  function showTargets(): void {
+    const from = target;
+    loadSeq++;
+    detailSeq++;
+    target = undefined;
+    overview = undefined;
+    expandedPages.clear();
+    loadingPages.clear();
+    pages.clear();
+    folded.clear();
+    inspector = undefined;
+    panel = "list";
+    helpOpen = false;
+    opsOpen = false;
+    unavailable = undefined;
+    notice = undefined;
+    screen = "targets";
+    rebuild();
+    const at = targetRows.findIndex((t) => t.target === from);
+    if (at >= 0) cursor.targets = at;
+  }
+
+  /** esc from the outline: back to the picker — fetched again only when a deep link never loaded it. */
+  function backToTargets(): void {
+    const loaded = targetsLoaded;
+    showTargets();
+    if (!loaded) void track(loadTargets(), "screen");
+  }
+
+  /** A target that could not be shown: its empty outline with the reason — unavailable is the screen's whole message, a miss is a footer line naming the targets that exist. */
+  function failOverview(name: string, failure: SurfaceNotFoundPayload | UnavailablePayload): void {
+    overview = undefined;
+    target = name;
+    screen = "outline";
+    expandedPages.clear();
+    loadingPages.clear();
+    pages.clear();
+    folded.clear();
+    inspector = undefined;
+    panel = "list";
+    helpOpen = false;
+    opsOpen = false;
+    rebuild();
+    if (failure.error === "unavailable") unavailable = failure.message;
+    else notice = targetMiss(name, failure);
+  }
+
+  /** A landed overview: the three target screens read it. A refresh (`keep`) leaves the screen and the open pages as they are — the caller fetches those again. */
+  function applyOverview(payload: SurfaceOverviewPayload, keep: boolean): void {
+    overview = payload;
+    target = payload.target;
+    pages.clear();
+    helpOpen = false;
+    opsOpen = false;
+    if (!keep) {
+      expandedPages.clear();
+      folded.clear();
+      cursor.outline = 0;
+      cursor.leads = 0;
+      cursor.matrix = 0;
+      inspector = undefined;
+      panel = "list";
+      screen = "outline";
+    }
+    rebuild();
+  }
+
+  /** A target's overview. `keep` is a refresh: the current screen stays, and what it shows — its open pages, the inspector's node — is fetched again. Never rejects. */
+  async function loadTarget(name: string, keep: boolean): Promise<void> {
+    const seq = ++loadSeq;
+    detailSeq++;
+    unavailable = undefined;
+    notice = undefined;
+    try {
+      const payload = await deps.overview(name);
+      if (seq !== loadSeq) return;
+      if ("error" in payload) {
+        failOverview(name, payload);
+        return;
+      }
+      const from = cursor[screen];
+      const ref = keep ? rowRef(selectedItem()) : undefined;
+      applyOverview(payload, keep);
+      await Promise.all([...expandedPages].map((pageRef) => loadPage(pageRef, false)));
+      if (seq !== loadSeq) return;
+      // the rows shrank while the open pages reloaded: put the cursor back where it was, on the same node
+      if (keep) {
+        cursor[screen] = from;
+        settleCursor(ref);
+      }
+      resyncInspector(keep);
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      failOverview(name, { error: "unavailable", message: messageOf(err) });
+    }
+  }
+
+  /**
+   * One page's functionalities with their endpoint cards — the outline's depth-2 rows.
+   * `open` is an expand: landing opens the page. Otherwise this is a refresh's reload,
+   * and the page ends as the analyst left it meanwhile (collapsed stays collapsed).
+   * A miss leaves it closed with a footer line. Never rejects.
+   */
+  async function loadPage(ref: string, open: boolean): Promise<void> {
+    const seq = loadSeq;
+    const t = target;
+    if (t === undefined) return;
+    loadingPages.add(ref);
+    try {
+      const payload = await deps.page(t, ref);
+      if (seq !== loadSeq) return;
+      if ("error" in payload) {
+        expandedPages.delete(ref);
+        notice = payload.error === "unavailable" ? payload.message : refMiss(ref, payload);
+      } else {
+        pages.set(ref, payload);
+        if (open) expandedPages.add(ref);
+      }
+      rebuild();
+    } catch (err) {
+      if (seq !== loadSeq) return;
+      expandedPages.delete(ref);
+      notice = messageOf(err);
+      rebuild();
+    } finally {
+      loadingPages.delete(ref);
+    }
+  }
+
+  /** The inspector's content for one node. Loading at once replaces what the panel shows (`loading…`), so a slow earlier open can never overwrite a later one. Never rejects. */
+  async function loadDetail(ref: string): Promise<void> {
+    const t = target;
+    if (t === undefined) return;
+    const seq = ++detailSeq;
+    const screenSeq = loadSeq;
+    inspector = { ref, status: "loading" };
+    inspScroll = 0;
+    try {
+      const payload = await deps.detail(t, ref);
+      if (seq !== detailSeq || screenSeq !== loadSeq) return;
+      inspector =
+        "error" in payload
+          ? { ref, status: "error", message: payload.error === "unavailable" ? payload.message : refMiss(ref, payload) }
+          : { ref, status: "ready", payload };
+    } catch (err) {
+      if (seq !== detailSeq || screenSeq !== loadSeq) return;
+      inspector = { ref, status: "error", message: messageOf(err) };
+    }
+  }
+
+  /** Whether the inspector already holds `ref` — loading or ready. Only a miss is fetched again. */
+  const showsNode = (ref: string): boolean => inspector?.ref === ref && inspector.status !== "error";
+
+  /** The inspector follows the list while it is shown: the newly selected node's detail loads — the one load an arrow key ever causes. A row that is no node loads nothing. */
+  function followInspector(): void {
+    if (!inspectorShown) return;
+    const ref = rowRef(selectedItem());
+    if (ref !== undefined && !showsNode(ref)) void track(loadDetail(ref), "detail");
+  }
+
+  /** After a landed overview: a shown inspector fetches again the node it shows (a refresh — even one the palette picked, not the selected row), or the selected node when it shows nothing yet. */
+  function resyncInspector(keep: boolean): void {
+    if (!inspectorShown) return;
+    const ref = keep && inspector !== undefined ? inspector.ref : rowRef(selectedItem());
+    if (ref !== undefined) void track(loadDetail(ref), "detail");
+  }
+
+  /** Opens or closes a page — loading its payload the first time — or folds a functionality's endpoints. Only on the outline, only on a row that can. */
+  function setExpanded(item: Item | undefined, expand: boolean): void {
+    if (screen !== "outline" || item === undefined) return;
+    if (item.kind === "page") {
+      if (expand) {
+        if (pages.has(item.ref)) {
+          expandedPages.add(item.ref); // loaded earlier in this screen: nothing was refreshed since, so it is still what the overview says
+          rebuild();
+        } else if (!loadingPages.has(item.ref)) {
+          void track(loadPage(item.ref, true), "page");
+        }
+      } else if (expandedPages.delete(item.ref)) {
+        rebuild(); // the payload stays: nothing was refreshed since it loaded
+      }
+      return;
+    }
+    if (item.kind !== "functionality" || !expandedPages.has(item.pageRef)) return;
+    const hasEndpoints = pages.get(item.pageRef)?.functionalities.some((f) => f.ref === item.ref && f.endpoints.length > 0) === true;
+    if (!hasEndpoints) return;
+    if (expand) folded.delete(item.ref);
+    else folded.add(item.ref);
+    rebuild();
+  }
+
+  /** Whether `expand` (space) on this row would close it. */
+  function isExpanded(item: Item | undefined): boolean {
+    if (item?.kind === "page") return expandedPages.has(item.ref);
+    return item?.kind === "functionality" && expandedPages.has(item.pageRef) && !folded.has(item.ref);
+  }
+
+  /** Opens a target's outline from anywhere — the deep link (`/surface <target>`) and the picker's enter. */
+  function openTarget(name: string): void {
+    void track(loadTarget(name, false), "screen");
+  }
+
+  /** enter: a target row opens the target; a node row — or the `ref` the route hands in from a palette pick — opens in the inspector, which takes the keys. The selection never moves. */
+  function openSelected(ref?: string): void {
+    if (ref === undefined) {
+      const item = selectedItem();
+      if (item === undefined) return;
+      if (item.kind === "target") {
+        openTarget(item.target);
+        return;
+      }
+      ref = rowRef(item);
+      if (ref === undefined) return;
+    }
+    inspectorShown = true;
+    panel = "inspector";
+    if (showsNode(ref)) return; // already loading or showing it: `r` is what fetches again
+    void track(loadDetail(ref), "detail");
+  }
+
+  /** 1/2/3 — another view of the same overview. The keys return to the list; a shown inspector follows the screen's own cursor. */
+  function showScreen(next: "outline" | "leads" | "matrix"): void {
+    if (overview === undefined || screen === next) return;
+    screen = next;
+    panel = "list";
+    rebuild();
+    followInspector();
+  }
+
+  /** tab — between the list and the inspector, only while the inspector is shown and has a node to show (the selected row is no node: the keys stay in the list). */
+  function cyclePanel(): void {
+    if (!inspectorShown) return;
+    if (panel === "inspector") {
+      panel = "list";
+      return;
+    }
+    followInspector();
+    if (inspector === undefined) return;
+    panel = "inspector";
+    inspScroll = 0;
+  }
+
+  /** i — hide the inspector, or show it for the selected node. */
+  function toggleInspector(): void {
+    inspectorShown = !inspectorShown;
+    if (inspectorShown) followInspector();
+    else panel = "list";
+  }
+
+  /** esc: the inspector gives the keys back, a screen falls back to the outline, the outline to the picker. */
+  function back(): void {
+    if (panel === "inspector") panel = "list";
+    else if (screen === "leads" || screen === "matrix") showScreen("outline");
+    else if (screen === "outline") backToTargets();
+  }
+
+  /** r — fetch again what the current screen shows. */
+  function refresh(): void {
+    if (screen === "targets") void track(loadTargets(), "screen");
+    else if (target !== undefined) void track(loadTarget(target, true), "screen");
+  }
+
+  /**
+   * One key's worth of state change. `arg` is the ref a palette pick hands `open`.
+   * An overlay (help, the ops menu) owns the keys while it is open. A miss from an
+   * earlier action stays in `notice` until the next key.
+   */
+  function dispatch(action: SurfaceAction, arg?: string): void {
+    // an overlay owns the keys while it is open: nothing reaches the screen beneath it
+    if (helpOpen) {
+      if (action === "help" || action === "back") helpOpen = false;
+      return;
+    }
+    if (opsOpen) {
+      if (action === "ops" || action === "back") opsOpen = false;
+      return;
+    }
+    notice = undefined;
+    switch (action) {
+      case "up":
+      case "down":
+        if (panel === "inspector") inspScroll = Math.max(0, inspScroll + (action === "up" ? -1 : 1));
+        else move(action === "up" ? -1 : 1);
+        break;
+      case "left":
+        setExpanded(selectedItem(), false);
+        break;
+      case "right":
+        setExpanded(selectedItem(), true);
+        break;
+      case "open":
+        openSelected(arg);
+        break;
+      case "expand":
+        setExpanded(selectedItem(), !isExpanded(selectedItem()));
+        break;
+      case "cyclePanel":
+        cyclePanel();
+        break;
+      case "toggleInspector":
+        toggleInspector();
+        break;
+      case "screenOutline":
+        showScreen("outline");
+        break;
+      case "screenLeads":
+        showScreen("leads");
+        break;
+      case "screenMatrix":
+        showScreen("matrix");
+        break;
+      case "ops":
+        opsOpen = true;
+        break;
+      case "refresh":
+        refresh();
+        break;
+      case "help":
+        helpOpen = true;
+        break;
+      case "back":
+        back();
+        break;
+      case "palette":
+      case "testTip":
+      case "quit":
+        break; // the route acts on these itself: the palette model, testTipPrompt(), quitDestination()
+    }
+  }
+
+  /** What the agent prompts are about. The inspector owns it while it has the keys; otherwise the selected row does — a lead by its own tip, any other node by its detail. A lead the inspector is showing counts as the lead: the analyst's pick is the more exact. */
+  function focus(): Focus | undefined {
+    const item = selectedItem();
+    const picked = item?.kind === "lead" ? item.lead : undefined;
+    const ref = panel === "inspector" ? inspector?.ref : (picked?.ref ?? rowRef(item));
+    if (ref === undefined) return undefined;
+    const detail = inspector?.status === "ready" && inspector.ref === ref ? inspector.payload : undefined;
+    return { ref, ...(detail !== undefined ? { detail } : {}), ...(picked !== undefined && picked.ref === ref ? { lead: picked } : {}) };
+  }
+
+  /** The prompt of the selected lead, or of the node's first tip still open (untested, or tested without an answer). `undefined` when there is nothing to test — and an out-of-scope node is never a test, whatever its payload says. */
+  function testTipPrompt(): string | undefined {
+    const f = focus();
+    if (overview === undefined || f === undefined || f.detail?.outOfScope === true) return undefined;
+    // a lead row and a detail's tip row carry no observation ids, and a tip's evidence is never padded with its node's: the prompt cites none
+    const base = { target: overview.target, scope: overview.scope, roles: overview.roles.map((role) => role.name), evidence: [] };
+    if (f.lead !== undefined) return buildTestTipPrompt(tipInput(base, f.lead, f.lead.ref));
+    const tip = f.detail?.tips.shown.find(isOpenTip);
+    if (f.detail === undefined || tip === undefined) return undefined;
+    return buildTestTipPrompt(tipInput(base, tip, tip.onRef)); // the tip's own node — the endpoint, never a functionality that rolls it up
+  }
+
+  /** Repeater: the node's request by ref, with the observations that carry it. Explain: the node as its inspector shows it. `undefined` with no node to act on. */
+  function opsPrompt(op: "repeater" | "explain"): string | undefined {
+    const f = focus();
+    if (overview === undefined || f === undefined) return undefined;
+    const detail = f.detail;
+    if (op === "repeater") return buildRepeaterPrompt({ target: overview.target, ref: f.ref, evidence: detail?.evidence.ids ?? [] });
+    const tips =
+      detail !== undefined
+        ? detail.tips.shown.map((tip) => tipText(tip, tip.onRef, detail.ref))
+        : f.lead !== undefined
+          ? [tipText(f.lead, f.lead.ref, f.lead.ref)]
+          : [];
+    return buildSurfaceExplainPrompt({ target: overview.target, ref: f.ref, facts: detail?.facts ?? [], tips });
+  }
+
+  /** The whole screen, derived on demand — nothing below is stored twice: the window, the layout and the inspector's scroll all follow the size and the cursor. */
+  function state(): SurfaceState {
+    const max = maxRows();
+    const offset = windowStart(rows.length, cursor[screen], max);
+    const cards = cardsState();
+    const view = inspectorState();
+    return {
+      screen,
+      ...(target !== undefined ? { target } : {}),
+      title: titleText(),
+      banner: bannerText(),
+      rows: rows.slice(offset, offset + max),
+      selected: cursor[screen],
+      windowOffset: offset,
+      total: rows.length,
+      panel,
+      panelIndex: panel === "inspector" ? 1 : 0,
+      ...(view !== undefined ? { inspector: view } : {}),
+      ...(helpOpen ? { help: { title: HELP.title, lines: [...HELP.lines] } } : {}),
+      ...(opsOpen ? { opsOpen: true } : {}),
+      layout: cards !== undefined ? "cards" : "outline",
+      ...(cards !== undefined ? { cards } : {}),
+      ...(unavailable !== undefined ? { unavailable } : {}),
+      ...(notice !== undefined ? { notice } : {}),
+    };
+  }
+
+  function whenSettled(): Promise<void> {
+    const waiting = [...inFlight].filter(isLive).map((flight) => flight.promise);
+    return waiting.length === 0 ? Promise.resolve() : Promise.all(waiting).then(() => whenSettled());
+  }
+
+  // the targets list starts loading the moment the model exists, like the entry screens' file list
+  void track(loadTargets(), "screen");
+
+  return {
+    state,
+
+    /** A resize re-windows and may flip the layout; nothing is fetched again. */
+    resize(next: { width: number; height: number }): void {
+      dims = { ...next };
+    },
+
+    dispatch,
+
+    /** Opens a target's outline from anywhere — the deep link (`/surface <target>`) and the picker's enter. */
+    openTarget,
+
+    testTipPrompt,
+    opsPrompt,
+    markerColor,
+
+    /** Resolves once no load that can still land is in flight — the route's repaint hook. A load that starts while waiting (an overview landing starts its pages) is waited for too; one superseded since is not. */
+    whenSettled,
+  };
+}
