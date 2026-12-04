@@ -15,7 +15,9 @@
  * that reads an endpoint's params — on the first functionality calling it. A
  * functionality shows a roll-up of its endpoints' tips (`rollupOf`), never a copy.
  *
- * Out-of-scope nodes get no tips of any rule: nothing invites testing out of scope.
+ * Out-of-scope nodes get no tips of any rule, and no tip names one: nothing invites testing out
+ * of scope. A functionality's rules see only the in-scope endpoints it calls and its in-scope
+ * flow neighbours.
  */
 import { deriveCapability, type Capability, type FunctionalityIntent } from "./capability";
 import { endpointFacts, type EndpointFacts } from "./facts";
@@ -52,9 +54,9 @@ export interface TipSubject {
   cookies: string[];
   /** The functionalities calling the endpoint, name-sorted. */
   functionalities: FunctionalityInfo[];
-  /** Functionality subject: the endpoints it calls, id-sorted. */
+  /** Functionality subject: the in-scope endpoints it calls, id-sorted — a tip never names an out-of-scope node. */
   endpoints: { id: string; method: string; path: string }[];
-  /** Functionality subject: the functionalities wired before / after it (`wires` edges), name-sorted. */
+  /** Functionality subject: the in-scope functionalities wired before / after it (`wires` edges), name-sorted. */
   wiring: { prev: FunctionalityInfo[]; next: FunctionalityInfo[] };
   capability: Capability;
 }
@@ -62,7 +64,12 @@ export interface TipSubject {
 /** What a rule returns when it fires. */
 export interface Firing {
   why: string;
-  /** Stored ids that carry the fact; absent, the subject endpoint's observations are cited. */
+  /**
+   * Stored ids that carry the fact. Absent, the subject endpoint's observations are cited (a name
+   * rule's default). An evidence rule returns the observations that carry its fact, and returns
+   * nothing when there are none — an empty list cites nothing, and is never padded with the
+   * endpoint's observations (design §7.1: unknown is not "no").
+   */
   evidence?: string[];
   /**
    * The exact number of supporting observations when `evidence` reaches the tip
@@ -157,17 +164,25 @@ function containing(names: readonly string[], words: readonly string[]): string[
 /**
  * Some segment of the path holds one of the `words` as whole words — never as a sub-string:
  * `pin` matches `/pin` and `/2fa/pin`, not `/ping`; `reset` matches `/password-reset`, not
- * `/presets`. A segment's words are its alphanumeric runs (`password-reset` → `password`, `reset`;
- * `.env` → `env`), split again where a lowercase letter meets an uppercase one (`resetPassword` →
- * `reset`, `Password`; digits stay with their word, so `2fa` is one) and folded like the token.
+ * `/presets`. A segment's words are its alphanumeric runs (`password-reset` → `password`, `reset`),
+ * split again where a lowercase letter meets an uppercase one (`resetPassword` → `reset`,
+ * `Password`; digits stay with their word, so `2fa` is one) and folded like the token.
  * A single word also matches as its plain plural (`messages` for `message`, no other suffix), and a
  * token may span consecutive words (`signin` — `/sign-in`, `/user-sign-in`; `apidocs` —
- * `/v3/api-docs.yaml`). A `{placeholder}` is no name.
+ * `/v3/api-docs.yaml`).
+ *
+ * A token with a dot in it names a dotfile and is matched literally instead, case-insensitively:
+ * the segment equals the token (`.env`, `.git`) or extends it after a dot (`.env.production`) —
+ * never the bare word `env` / `git`, which `/env.js` and `/api/env` hold and a dotfile does not.
+ * A `{placeholder}` is no name.
  */
 function segmentHasWord(path: string, words: readonly string[]): boolean {
-  const tokens = new Set(words.map(foldName));
+  const dotfiles = words.filter((word) => word.includes(".")).map((word) => word.toLowerCase());
+  const tokens = new Set(words.filter((word) => !word.includes(".")).map(foldName));
   const segments = path.split("/").filter((segment) => segment !== "" && !/^\{[^}]*\}$/.test(segment));
   return segments.some((segment) => {
+    const name = segment.toLowerCase();
+    if (dotfiles.some((dotfile) => name === dotfile || name.startsWith(`${dotfile}.`))) return true;
     // alphanumeric runs, then camelCase: a lowercase letter followed by an uppercase one is a boundary
     const parts = segment.split(/[^\p{L}\p{N}]+/u).flatMap((run) => run.split(/(?<=\p{Ll})(?=\p{Lu})/u)).filter((part) => part !== "");
     // every run of consecutive words, folded: `sign`, `signin` for `/sign-in`
@@ -316,8 +331,12 @@ function graphqlFields(json: boolean, body: readonly string[]): string[] | undef
 
 // ---- auth-session facts (design §7.6: the session-cookie row) ----
 
-/** A cookie name that reads as session-bearing: one of the words inside the folded name — `sid`, `session_id`, `AUTH-TOKEN`, `login_jwt`. */
-const isSessionCookie = (name: string): boolean => holds(foldName(name), ["session", "sess", "sid", "token", "auth", "jwt", "login", "id"]);
+/**
+ * A cookie name that reads as session-bearing: one of the words inside the folded name — `sid`, `session_id`, `AUTH-TOKEN`, `login_jwt`,
+ * so `JSESSIONID`, `PHPSESSID` and `connect.sid` count. Never a bare `id`: `_gid`, `__zlcmid`, `countryId` are analytics and preference
+ * cookies, on nearly every page.
+ */
+const isSessionCookie = (name: string): boolean => holds(foldName(name), ["session", "sess", "sid", "token", "auth", "jwt", "login"]);
 
 /** The flags a session-like Set-Cookie lacks — `secure` and / or `samesite`; undefined when it carries both or is not session-like. */
 function lackingFlags(cookie: SetCookieFacts): string[] | undefined {
@@ -514,7 +533,7 @@ export const TIP_RULES: TipRule[] = [
       const path = endpointPath(s.node);
       // render/send-like: templates, mail, documents — a whole word of a segment
       const renderLike = segmentHasWord(path, [
-        "render", "send", "mail", "template", "preview", "print", "export", "notify", "invite", "sms", "message",
+        "render", "send", "mail", "template", "preview", "print", "export", "notify", "notification", "invite", "sms", "message",
         "pdf", "report", "invoice", "receipt", "newsletter",
       ]);
       if (names.length === 0 || !renderLike) return undefined;
@@ -613,8 +632,8 @@ export const TIP_RULES: TipRule[] = [
     subject: "endpoint",
     when: (s) => {
       const path = endpointPath(s.node);
-      // whole words only: `env` inside `environment` and `git` inside `digital` leak nothing, while a word
-      // may sit inside a segment: `phpinfo.php`, `swagger-ui`, `/v3/api-docs`, `.env.production`
+      // whole words, and the dotfiles literally: `env` inside `environment` and `git` inside `digital` leak nothing, nor does
+      // the bare word `env` (`/env.js`); a word may sit inside a segment: `phpinfo.php`, `swagger-ui`, `/v3/api-docs`
       const sensitive = segmentHasWord(path, [".env", ".git", "actuator", "phpinfo", "debug", "console", "swagger", "api-docs"]);
       const answered = successStatuses(s.node);
       if (!sensitive || answered.length === 0) return undefined;
@@ -678,10 +697,9 @@ export const TIP_RULES: TipRule[] = [
     subject: "endpoint",
     when: (s) => {
       if (!headerAbsent(s.facts, "strict-transport-security") || !servedOverHttps(s)) return undefined;
-      return {
-        why: `${absentFrom(s.facts, "strict-transport-security")}, served over HTTPS`,
-        evidence: citing(s, (o) => isHttps(o.request.url) && o.responseSeen.headerReportingCount > 0 && !o.responseSeen.headerNames.includes("strict-transport-security")),
-      };
+      const evidence = citing(s, (o) => isHttps(o.request.url) && o.responseSeen.headerReportingCount > 0 && !o.responseSeen.headerNames.includes("strict-transport-security"));
+      // an https response whose headers were never reported is unknown, not "no HSTS": nothing carries the fact
+      return evidence.length === 0 ? undefined : { why: `${absentFrom(s.facts, "strict-transport-security")}, served over HTTPS`, evidence };
     },
   },
   {
@@ -711,7 +729,10 @@ export const TIP_RULES: TipRule[] = [
     subject: "endpoint",
     when: (s) => {
       const why = corsWhy(s.facts.headerValues);
-      return why === undefined ? undefined : { why, evidence: citing(s, (o) => corsWhy(o.responseSeen.headerValues) !== undefined) };
+      if (why === undefined) return undefined;
+      // the headers are read per response: an origin on one and credentials on another prove nothing — no observation carries the fact
+      const evidence = citing(s, (o) => corsWhy(o.responseSeen.headerValues) !== undefined);
+      return evidence.length === 0 ? undefined : { why, evidence };
     },
   },
   {
@@ -751,12 +772,11 @@ export const TIP_RULES: TipRule[] = [
         s.params.filter((p) => p.location === "body").map((p) => p.name),
       );
       if (names === undefined) return undefined;
-      return {
-        why: `JSON body with ${quoted(names)}`,
-        evidence: citing(s, (o) =>
-          graphqlFields(mimeOf(o.request.contentType) === "application/json", (o.params ?? []).filter((p) => p.in === "body").map((p) => p.name)) !== undefined,
-        ),
-      };
+      // one JSON body must carry the fields: `query` in one request and `variables` in another are no document — nothing carries the fact
+      const evidence = citing(s, (o) =>
+        graphqlFields(mimeOf(o.request.contentType) === "application/json", (o.params ?? []).filter((p) => p.in === "body").map((p) => p.name)) !== undefined
+      );
+      return evidence.length === 0 ? undefined : { why: `JSON body with ${quoted(names)}`, evidence };
     },
   },
 
@@ -1023,8 +1043,9 @@ function tipOf(rule: TipRule, fired: Firing, onRef: string, stateChanging: boole
     why: fired.why,
     try: rule.try,
     onRef,
-    // every id the tip rests on — uncapped until capEvidence pairs the cap with the exact total
-    evidence: uniqueIds(fired.evidence !== undefined && fired.evidence.length > 0 ? fired.evidence : defaults),
+    // every id the tip rests on — uncapped until capEvidence pairs the cap with the exact total.
+    // Only an absent list falls back to the subject endpoint's observations: an empty one cites nothing.
+    evidence: uniqueIds(fired.evidence ?? defaults),
     evidenceTotal: fired.evidenceTotal ?? 0,
     ...(verdict === undefined ? {} : { verdict }),
     needsGoAhead: rule.needsGoAhead === true,
@@ -1068,6 +1089,8 @@ export function tipsFor(store: SurfaceStore): Map<string, Tip[]> {
     };
   };
   const byName = (a: FunctionalityInfo, b: FunctionalityInfo): number => byString(a.name, b.name) || byString(a.id, b.id);
+  // a tip never names an out-of-scope node (design §7.6): a functionality's rules see the in-scope half of its neighbourhood
+  const inScope = <T extends { id: string }>(nodes: readonly T[]): T[] => nodes.filter((n) => !store.node(n.id)?.outOfScope);
   const calledOf = new Map<string, TipSubject["endpoints"]>(); // functionalityId → the endpoints it calls
   const callersOf = new Map<string, FunctionalityInfo[]>(); // endpointId → the functionalities calling it
   const prevOf = new Map<string, FunctionalityInfo[]>(); // functionalityId → wired before it
@@ -1117,6 +1140,7 @@ export function tipsFor(store: SurfaceStore): Map<string, Tip[]> {
   }
   for (const node of functionalities) {
     if (node.outOfScope) continue;
+    const called = (calledOf.get(node.id) ?? []).sort((a, b) => byString(a.id, b.id));
     const subject: TipSubject = {
       kind: "Functionality",
       node,
@@ -1125,11 +1149,12 @@ export function tipsFor(store: SurfaceStore): Map<string, Tip[]> {
       params: [],
       cookies: [],
       functionalities: [],
-      endpoints: (calledOf.get(node.id) ?? []).sort((a, b) => byString(a.id, b.id)),
-      wiring: { prev: (prevOf.get(node.id) ?? []).sort(byName), next: (nextOf.get(node.id) ?? []).sort(byName) },
+      endpoints: inScope(called),
+      wiring: { prev: inScope((prevOf.get(node.id) ?? []).sort(byName)), next: inScope((nextOf.get(node.id) ?? []).sort(byName)) },
       capability,
     };
-    const stateChanging = subject.endpoints.some((e) => isStateChanging(e.method));
+    // a fact about the functionality whether or not that endpoint is in scope: it does call a state-changing one
+    const stateChanging = called.some((e) => isStateChanging(e.method));
     for (const rule of TIP_RULES) {
       if (rule.subject !== "functionality") continue;
       const fired = rule.when(subject);
