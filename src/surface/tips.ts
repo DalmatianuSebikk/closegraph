@@ -21,7 +21,7 @@ import { deriveCapability, type Capability, type FunctionalityIntent } from "./c
 import { endpointFacts, type EndpointFacts } from "./facts";
 import { mimeOf, pathParamName } from "./normalize";
 import type { SurfaceStore } from "./store";
-import { makeSurfaceNodeId, type ParamLocation, type StoredObservation, type SurfaceNode, type VerdictRecord } from "./types";
+import { makeSurfaceNodeId, type ParamLocation, type SetCookieFacts, type StoredObservation, type SurfaceNode, type VerdictRecord } from "./types";
 
 export type TipCategory = "injection" | "access-control" | "misconfiguration" | "auth-session" | "business-logic";
 /** `evidence` rests on something observed; `name` rests on a name alone and says so. */
@@ -59,6 +59,19 @@ export interface TipSubject {
   capability: Capability;
 }
 
+/** What a rule returns when it fires. */
+export interface Firing {
+  why: string;
+  /** Stored ids that carry the fact; absent, the subject endpoint's observations are cited. */
+  evidence?: string[];
+  /**
+   * The exact number of supporting observations when `evidence` reaches the tip
+   * already capped — the role gaps cite at most 10 ids per role. Absent, the tip
+   * counts `evidence`.
+   */
+  evidenceTotal?: number;
+}
+
 export interface TipRule {
   /** Stable — a verdict claim cites it. */
   id: string;
@@ -78,8 +91,8 @@ export interface TipRule {
   subject: "endpoint" | "endpoint-via-functionality" | "functionality";
   /** The technique needs the analyst's explicit go-ahead before anything is sent. */
   needsGoAhead?: boolean;
-  /** What the tip rests on. `evidence` names the stored ids that carry the fact; absent, the subject endpoint's observations are cited. */
-  when(s: TipSubject): { why: string; evidence?: string[] } | undefined;
+  /** What the tip rests on. */
+  when(s: TipSubject): Firing | undefined;
 }
 
 export interface Tip {
@@ -94,6 +107,8 @@ export interface Tip {
   onRef: string;
   /** Stored observation ids: sorted unique, at most 10. */
   evidence: string[];
+  /** The exact number of stored observations the tip rests on — the total `evidence` is capped from. */
+  evidenceTotal: number;
   /** The stored verdict for this rule on the subject node, when the analyst posted one. */
   verdict?: VerdictRecord;
   needsGoAhead: boolean;
@@ -125,6 +140,18 @@ function matching(params: TipSubject["params"], words: readonly string[]): strin
     if (folded.includes(foldName(param.name)) && !names.includes(param.name)) names.push(param.name);
   }
   return names;
+}
+
+/** Whether an already folded name contains one of the `words`: `accesstoken` and `refreshtoken` both hold `token`. */
+const holds = (form: string, words: readonly string[]): boolean => words.some((word) => form.includes(foldName(word)));
+
+/** The names in `names` (unique, in `names` order) whose folded form CONTAINS one of the `words`: `access_token`, `refreshToken` and `tokens` all match `token`. */
+function containing(names: readonly string[], words: readonly string[]): string[] {
+  const hits: string[] = [];
+  for (const name of names) {
+    if (holds(foldName(name), words) && !hits.includes(name)) hits.push(name);
+  }
+  return hits;
 }
 
 /** The path's segments, folded — a `{placeholder}` is no name and is skipped. */
@@ -166,10 +193,15 @@ const quote = (name: string): string => `\`${name}\``;
 /** "`q`" / "`q`, `sort`" — a name that sits in two locations is listed once. */
 const quoted = (names: readonly string[]): string => [...new Set(names)].map(quote).join(", ");
 
-/** "param `sort` looks like a lookup" / "params `sort`, `q` look like lookups". */
-function looksLike(names: readonly string[], singular: string, plural: string): string {
-  return names.length === 1 ? `param ${quote(names[0]!)} looks like ${singular}` : `params ${quoted(names)} look like ${plural}`;
+/** "param `sort` looks like a lookup" / "params `sort`, `q` look like lookups" — `noun` names the kind (`cookie` → "cookie `sid` looks like …"). */
+function looksLike(names: readonly string[], singular: string, plural: string, noun = "param"): string {
+  return names.length === 1
+    ? `${noun} ${quote(names[0]!)} looks like ${singular}`
+    : `${noun}s ${quoted(names)} look like ${plural}`;
 }
+
+/** A business-logic tip's `why`: a reminder — no rule detects a logic flaw, the tip only stops the analyst forgetting to look (design §7.6). */
+const reminder = (why: string): string => `reminder: ${why}`;
 
 /** The stored ids of the subject's observations that carry a fact. */
 const citing = (s: TipSubject, carries: (o: StoredObservation) => boolean): string[] => s.observations.filter(carries).map((o) => o.storedId);
@@ -268,22 +300,48 @@ function graphqlFields(json: boolean, body: readonly string[]): string[] | undef
   return json && names.length >= 2 && names.some((name) => foldName(name) === "query") ? names : undefined;
 }
 
+// ---- auth-session facts (design §7.6: the session-cookie row) ----
+
+/** A cookie name that reads as session-bearing: one of the words inside the folded name — `sid`, `session_id`, `AUTH-TOKEN`, `login_jwt`. */
+const isSessionCookie = (name: string): boolean => holds(foldName(name), ["session", "sess", "sid", "token", "auth", "jwt", "login", "id"]);
+
+/** The flags a session-like Set-Cookie lacks — `secure` and / or `samesite`; undefined when it carries both or is not session-like. */
+function lackingFlags(cookie: SetCookieFacts): string[] | undefined {
+  if (!isSessionCookie(cookie.name)) return undefined;
+  const missing = [cookie.secure === true ? "" : "secure", cookie.samesite === undefined ? "samesite" : ""].filter((flag) => flag !== "");
+  return missing.length === 0 ? undefined : missing;
+}
+
 // ---- the starter pack (design §7.6) ----
 
 /** A rule that fires when a param's name is one of `words` — the plain "param like …" rows. */
-function namedParam(rule: { id: string; technique: string; cwe: string; try: string; words: string[]; like: [singular: string, plural: string]; needsGoAhead?: boolean }): TipRule {
+function namedParam(rule: {
+  id: string;
+  category: TipCategory;
+  technique: string;
+  cwe: string;
+  try: string;
+  words: string[];
+  like: [singular: string, plural: string];
+  /** `endpoint`, unless the tip belongs to the functionality calling the endpoint. */
+  subject?: "endpoint" | "endpoint-via-functionality";
+  needsGoAhead?: boolean;
+}): TipRule {
   return {
     id: rule.id,
-    category: "injection",
+    category: rule.category,
     technique: rule.technique,
     cwe: rule.cwe,
     strength: "name",
     try: rule.try,
-    subject: "endpoint",
+    subject: rule.subject ?? "endpoint",
     ...(rule.needsGoAhead ? { needsGoAhead: true } : {}),
     when: (s) => {
       const names = matching(s.params, rule.words);
-      return names.length === 0 ? undefined : { why: looksLike(names, rule.like[0], rule.like[1]) };
+      if (names.length === 0) return undefined;
+      const why = looksLike(names, rule.like[0], rule.like[1]);
+      // a business-logic tip is a reminder, and says so
+      return { why: rule.category === "business-logic" ? reminder(why) : why };
     },
   };
 }
@@ -368,6 +426,7 @@ export const TIP_RULES: TipRule[] = [
   },
   namedParam({
     id: "sql-injection-lookup-param",
+    category: "injection",
     technique: "try SQL injection",
     cwe: "CWE-89",
     try: "`'`, boolean pairs, errors, timing",
@@ -393,6 +452,7 @@ export const TIP_RULES: TipRule[] = [
   },
   namedParam({
     id: "command-injection-param",
+    category: "injection",
     technique: "try command injection",
     cwe: "CWE-78",
     try: "chain a second command",
@@ -401,6 +461,7 @@ export const TIP_RULES: TipRule[] = [
   }),
   namedParam({
     id: "path-traversal-param",
+    category: "injection",
     technique: "try path traversal",
     cwe: "CWE-22",
     try: "`../`, `....//`, encodings",
@@ -409,6 +470,7 @@ export const TIP_RULES: TipRule[] = [
   }),
   namedParam({
     id: "ssrf-url-param",
+    category: "injection",
     technique: "try SSRF",
     cwe: "CWE-918",
     try: "point it at an address you control (needs your go-ahead)",
@@ -418,6 +480,7 @@ export const TIP_RULES: TipRule[] = [
   }),
   namedParam({
     id: "open-redirect-param",
+    category: "injection",
     technique: "try an open redirect",
     cwe: "CWE-601",
     try: "put an external URL in that param; watch `Location`",
@@ -446,6 +509,7 @@ export const TIP_RULES: TipRule[] = [
   },
   namedParam({
     id: "upload-param-name",
+    category: "injection",
     technique: "try upload restrictions",
     cwe: "CWE-434",
     try: "double extensions, content-type mismatch, SVG with script",
@@ -468,6 +532,8 @@ export const TIP_RULES: TipRule[] = [
       return {
         why: `${gaps.map((g) => g.role).join(", ")} reached this though intended for ${first.intendedRoles.join(", ")} (${first.provenance === "declared" ? "declared" : "agent guess"})`,
         evidence: gaps.flatMap((g) => g.evidence),
+        // a gap cites at most 10 ids per role (capability.ts); the gaps' roles are distinct, so their totals add up exactly
+        evidenceTotal: gaps.reduce((sum, g) => sum + g.evidenceTotal, 0),
       };
     },
   },
@@ -679,6 +745,146 @@ export const TIP_RULES: TipRule[] = [
       };
     },
   },
+
+  // auth-session — session cookies, CSRF, tokens, the reset and login paths
+  {
+    id: "cookie-flags-missing",
+    category: "auth-session",
+    technique: "Cookie flags missing",
+    cwe: "CWE-614",
+    strength: "evidence",
+    try: "check cookie flags",
+    subject: "endpoint",
+    when: (s) => {
+      // read per observation: the endpoint's `setCookieFlags` keeps only the last setter of a cookie name
+      const weak = new Set<string>();
+      for (const o of s.observations) {
+        for (const cookie of o.responseSeen.setCookies) {
+          const missing = lackingFlags(cookie);
+          if (missing !== undefined) weak.add(`\`${cookie.name}\` was set without ${quoted(missing)}`);
+        }
+      }
+      if (weak.size === 0) return undefined;
+      return { why: [...weak].join("; "), evidence: citing(s, (o) => o.responseSeen.setCookies.some((cookie) => lackingFlags(cookie) !== undefined)) };
+    },
+  },
+  {
+    id: "csrf-token-absent",
+    category: "auth-session",
+    technique: "try CSRF",
+    cwe: "CWE-352",
+    strength: "name",
+    try: "test without a token (check SameSite first)",
+    subject: "endpoint",
+    when: (s) => {
+      if (!isStateChanging(s.node.attrs.method)) return undefined;
+      const challenged = s.node.attrs.requiresAuth === true;
+      // authenticated = challenged, or cookies were seen on the endpoint
+      if (!challenged && s.cookies.length === 0) return undefined;
+      if (containing([...s.params.map((p) => p.name), ...s.cookies], ["csrf", "xsrf"]).length > 0) return undefined;
+      // a token in a request header is never stored: the names seen are all this rests on
+      return {
+        why: `authenticated (${challenged ? "challenged" : `${quoted(s.cookies)} seen`}), state-changing; no csrf- or xsrf-like param or cookie seen (absence is not proof)`,
+      };
+    },
+  },
+  {
+    id: "auth-token-present",
+    category: "auth-session",
+    technique: "Auth token present",
+    cwe: "CWE-613",
+    strength: "name",
+    try: "check where it is accepted, expiry, algorithm, scope",
+    subject: "endpoint",
+    when: (s) => {
+      const words = ["token", "jwt", "accesstoken", "apikey", "session"];
+      const params = containing(s.params.map((p) => p.name), words);
+      const cookies = containing(s.cookies, words);
+      if (params.length === 0 && cookies.length === 0) return undefined;
+      return {
+        why: [
+          params.length === 0 ? "" : looksLike(params, "an auth token", "auth tokens"),
+          cookies.length === 0 ? "" : looksLike(cookies, "an auth token", "auth tokens", "cookie"),
+        ]
+          .filter((part) => part !== "")
+          .join("; "),
+      };
+    },
+  },
+  {
+    id: "password-reset-host-header",
+    category: "auth-session",
+    technique: "Password reset host header",
+    cwe: "CWE-644",
+    strength: "name",
+    try: "try `Host` / `X-Forwarded-Host` poisoning of the reset link",
+    subject: "endpoint",
+    when: (s) => {
+      const path = endpointPath(s.node);
+      // the words sit inside a segment: `/forgot-password`, `/api/reset`, `/account/recover`
+      if (!segmentHas(path, ["reset", "forgot", "recover"])) return undefined;
+      return { why: `\`${path}\` looks like a password reset path` };
+    },
+  },
+  {
+    id: "auth-brute-force",
+    category: "auth-session",
+    technique: "Auth brute force",
+    cwe: "CWE-307",
+    strength: "name",
+    try: "check rate limiting / lockout",
+    subject: "endpoint",
+    when: (s) => {
+      const path = endpointPath(s.node);
+      // the words sit inside a segment: `/sign-in`, `/otp/send`, `/2fa/verify`, `/wp-login.php`
+      if (!segmentHas(path, ["login", "signin", "otp", "2fa", "verify", "pin"])) return undefined;
+      return { why: `\`${path}\` looks like a login or verification path` };
+    },
+  },
+
+  // business-logic — reminders: no rule detects a logic flaw
+  namedParam({
+    id: "logic-tunable-amount",
+    category: "business-logic",
+    technique: "Tunable amounts",
+    cwe: "CWE-840",
+    try: "try negative, zero, huge values; altered price; reused coupon",
+    words: ["qty", "quantity", "amount", "price", "total", "discount", "coupon", "credit", "balance", "points"],
+    like: ["a tunable amount", "tunable amounts"],
+    subject: "endpoint-via-functionality",
+  }),
+  {
+    id: "logic-multi-step",
+    category: "business-logic",
+    technique: "Multi-step flow",
+    cwe: "CWE-841",
+    strength: "name",
+    try: "try skipping or replaying steps",
+    subject: "functionality",
+    when: (s) => {
+      const prev = s.wiring.prev.map((f) => f.name);
+      const next = s.wiring.next.map((f) => f.name);
+      if (prev.length === 0 && next.length === 0) return undefined;
+      const where = [prev.length === 0 ? "" : `after ${quoted(prev)}`, next.length === 0 ? "" : `before ${quoted(next)}`].filter((part) => part !== "");
+      return { why: reminder(`wired into a flow (${where.join(", ")})`) };
+    },
+  },
+  {
+    id: "logic-race-on-side-effect",
+    category: "business-logic",
+    technique: "Race on a side effect",
+    cwe: "CWE-362",
+    strength: "name",
+    try: "try the same request twice in parallel (needs your go-ahead)",
+    subject: "functionality",
+    needsGoAhead: true,
+    when: (s) => {
+      // state-changing endpoints with a side-effect word inside a segment: `/transfers`, `/api/redeem`, `/cancel`
+      const effects = s.endpoints.filter((e) => isStateChanging(e.method) && segmentHas(e.path, ["transfer", "withdraw", "redeem", "refund", "invite", "checkout", "cancel"]));
+      if (effects.length === 0) return undefined;
+      return { why: reminder(`calls ${effects.map((e) => `${e.method} \`${e.path}\``).join(", ")}`) };
+    },
+  },
 ];
 
 // ---- order and markers ----
@@ -740,13 +946,17 @@ export function rollupOf(tips: Map<string, Tip[]>, store: SurfaceStore, function
 
 // ---- evaluation ----
 
-type Firing = NonNullable<ReturnType<TipRule["when"]>>;
-
 function pushTo<T>(map: Map<string, T[]>, key: string, value: T): void {
   const list = map.get(key);
   if (list === undefined) map.set(key, [value]);
   else list.push(value);
 }
+
+/** Sorted unique stored ids. */
+const uniqueIds = (ids: readonly string[]): string[] => [...new Set(ids)].sort();
+
+/** Sorted unique, at most EVIDENCE_CAP. */
+const capped = (ids: readonly string[]): string[] => uniqueIds(ids).slice(0, EVIDENCE_CAP);
 
 /**
  * One tip per (node, rule) — design §7.6, and a verdict is per (subject, rule).
@@ -765,12 +975,20 @@ function addTip(collected: Map<string, Tip[]>, tip: Tip): void {
   const whys = prior.why.split("; ");
   if (!whys.includes(tip.why)) whys.push(tip.why);
   prior.why = whys.join("; ");
-  prior.evidence = capped([...prior.evidence, ...tip.evidence]);
+  prior.evidence = uniqueIds([...prior.evidence, ...tip.evidence]);
+  prior.evidenceTotal = Math.max(prior.evidenceTotal, tip.evidenceTotal);
   prior.stateChanging = prior.stateChanging || tip.stateChanging;
 }
 
-/** Sorted unique, at most EVIDENCE_CAP. */
-const capped = (ids: readonly string[]): string[] => [...new Set(ids)].sort().slice(0, EVIDENCE_CAP);
+/**
+ * Cuts a tip's `evidence` to EVIDENCE_CAP and records the exact total it was cut
+ * from — the honesty rule: every cap is paired with its exact total. Until here a
+ * collected tip holds every id it rests on, so a join (`addTip`) loses none.
+ */
+function capEvidence(tip: Tip): void {
+  tip.evidenceTotal = Math.max(tip.evidenceTotal, tip.evidence.length);
+  tip.evidence = capped(tip.evidence);
+}
 
 /** The verdict stored for `ruleId` on the node a tip attaches to — a copy, so no reader reaches the store through a tip. */
 function verdictOn(node: SurfaceNode | undefined, ruleId: string): VerdictRecord | undefined {
@@ -791,7 +1009,9 @@ function tipOf(rule: TipRule, fired: Firing, onRef: string, stateChanging: boole
     why: fired.why,
     try: rule.try,
     onRef,
-    evidence: capped(fired.evidence !== undefined && fired.evidence.length > 0 ? fired.evidence : defaults),
+    // every id the tip rests on — uncapped until capEvidence pairs the cap with the exact total
+    evidence: uniqueIds(fired.evidence !== undefined && fired.evidence.length > 0 ? fired.evidence : defaults),
+    evidenceTotal: fired.evidenceTotal ?? 0,
     ...(verdict === undefined ? {} : { verdict }),
     needsGoAhead: rule.needsGoAhead === true,
     stateChanging,
@@ -902,6 +1122,8 @@ export function tipsFor(store: SurfaceStore): Map<string, Tip[]> {
       if (fired !== undefined) addTip(collected, tipOf(rule, fired, node.id, stateChanging, node, []));
     }
   }
+
+  for (const list of collected.values()) for (const tip of list) capEvidence(tip);
 
   const tips = new Map<string, Tip[]>();
   for (const node of [...endpoints, ...functionalities]) {
