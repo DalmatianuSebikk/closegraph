@@ -30,6 +30,9 @@ import {
 import { ideLayout, toSegments, type IdeCard, type IdeColumn, type IdeSegment } from "../src/view/ide-layout.js"
 import type { EntryFileViewState, EntryRow, FileListState } from "../src/view/ide-entry-model.js"
 import { reconcileWires } from "../src/view/ide-entry-model.js"
+import { cardsForPage, surfaceLayout } from "../src/view/surface-layout.js"
+import { createSurfaceModel, markerColor, SURFACE_KEYMAP, type SurfaceAction, type SurfaceState } from "../src/view/surface-model.js"
+import { parseEndpointRef } from "../src/surface/types.js"
 import type {
   FilesPayload,
   FileSymbolsPayload,
@@ -70,6 +73,10 @@ import type { SourceWindowState } from "../src/view/source-window-model.js"
  * Screen union above). Additive: the `graph` route + `closegraph.open` command are
  * untouched. Bold/underline segments ride the `attributes` bitmask prop (TextOptions
  * has no bold/underline boolean props in @opentui/solid 0.8.x).
+ *
+ * closegraph surface plan Task 13: the `surface` route (SurfaceRoute) is the third sibling —
+ * the attack surface of one observed target, from src/view/surface-model.ts (state) and
+ * surface-layout.ts (the wide card canvas). The same split: every decision is a pure module's.
  */
 
 /** One rpc bridge helper: thrown bridge errors become the typed unavailable payload.
@@ -2143,6 +2150,538 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
   )
 }
 
+// ---- the surface route (design §7.9). Thin like its siblings: what to show and what each key
+// does is the pure model's (src/view/surface-model.ts) and the pure composer's
+// (surface-layout.ts); this layer owns the view stack (title · banner · the list or the card
+// canvas beside the inspector · the notice line · the hint), the shared palette overlay, the
+// two overlays the model only flags (help, the ops menu), the agent bridge (`runAskAgent`) and
+// the repaint hook (`whenSettled`). It re-declares the IDE route's segment row, panel box and
+// palette/help overlays rather than sharing them: those are closures over that route's own
+// model, sync and dims, and that route is frozen.
+
+/**
+ * Terminal rows the route's chrome takes — the model's own budget (`CHROME_ROWS`, private
+ * there): the title, the banner, the notice line and the hint. The list windows to
+ * `height - SURFACE_CHROME_ROWS` rows, so the rows fill the body exactly;
+ * tests/view/surface-route.test.ts pins the two to each other.
+ */
+export const SURFACE_CHROME_ROWS = 4
+
+/** The surface's operations (design §7.9 "ops menu"): open in Repeater, explain, custom ask. */
+export type SurfaceOp = "repeater" | "explain" | "custom"
+
+export interface SurfaceOpItem {
+  id: SurfaceOp
+  /** The key that picks it while the menu is open. */
+  key: string
+  label: string
+}
+
+const OP_REPEATER: SurfaceOpItem = { id: "repeater", key: "r", label: "open in Repeater (create_repeater_tab) — nothing is sent" }
+const OP_EXPLAIN: SurfaceOpItem = { id: "explain", key: "e", label: "explain this node" }
+const OP_CUSTOM: SurfaceOpItem = { id: "custom", key: "c", label: "ask the agent something else about this node" }
+
+/** How the model says what its prompts are about: the first line of every explain prompt it builds (`buildSurfaceExplainPrompt`). */
+const FOCUS_LINE_PREFIX = "[surface focus: "
+
+/**
+ * The ops menu, read off the model's own answer. `explainPrompt` is `model.opsPrompt("explain")`:
+ * `undefined` when there is no node to act on (the picker, a row that is no node). Otherwise
+ * its first line names the node every op is about (`[surface focus: <target> — <ref>]`) — it
+ * titles the menu and prefixes a custom ask, as the IDE's `[graph focus: …]` prefixes a chat.
+ * Which node that is, is the model's to say: the inspector's while it has the keys (a palette
+ * pick under a closed page, a clicked tip line), else the selected row's.
+ *
+ * Repeater is offered for an endpoint only: its prompt is an endpoint's request, and a page or
+ * a functionality has none. The ref is read back off the focus line for `parseEndpointRef` —
+ * the target is a host and never holds the ` — ` separator, so the first one is the model's.
+ * A line that is not the focus line offers only the two ops that fit any node.
+ */
+export function surfaceOps(explainPrompt: string | undefined): { focusLine: string; items: SurfaceOpItem[] } | undefined {
+  if (explainPrompt === undefined) return undefined
+  const focusLine = explainPrompt.split("\n")[0] ?? ""
+  const body = focusLine.startsWith(FOCUS_LINE_PREFIX) && focusLine.endsWith("]") ? focusLine.slice(FOCUS_LINE_PREFIX.length, -1) : ""
+  const separator = body.indexOf(" — ")
+  const ref = separator < 0 ? "" : body.slice(separator + " — ".length)
+  return { focusLine, items: parseEndpointRef(ref) === undefined ? [OP_EXPLAIN, OP_CUSTOM] : [OP_REPEATER, OP_EXPLAIN, OP_CUSTOM] }
+}
+
+/**
+ * Where the surface card canvas's window starts (the IDE file view's `anchor`): its first row
+ * when the canvas fits the `body` rows, else two rows above the selected card's top border —
+ * its title row is the first carrying its ref, since border and arrow cells carry none — and
+ * never past the last row. A canvas without the selected card on it is shown from the top.
+ */
+export function surfaceCanvasAnchor(canvas: { rows: IdeSegment[][]; height: number }, selectedRef: string | undefined, body: number): number {
+  if (canvas.height <= body) return 0
+  const top = selectedRef === undefined ? -1 : canvas.rows.findIndex((row) => row.some((segment) => segment.ref === selectedRef))
+  return Math.max(0, Math.min(top - 3, canvas.height - body))
+}
+
+/**
+ * The `surface` route (design §7.9): one observed target's attack surface — the target picker,
+ * the outline / leads / matrix screens, the inspector, the wide card canvas — and the bridge to
+ * the analyst's agent (`t` test tip, `o` ops). `/surface <target>` deep-links a target; without
+ * one the picker opens.
+ *
+ * - One keyboard handler, one precedence: the host's dialog (while a custom ask is typed) →
+ *   the palette overlay → help → the ops menu → `SURFACE_KEYMAP` through `dispatch`. The model's
+ *   own rule is that help and the ops menu own every key while they are open; here they swallow them.
+ * - The route acts itself on the three actions the model only lists: `palette`, `testTip`, `quit`.
+ * - Every action repaints at once, and again when the loads it may have started have landed
+ *   (`whenSettled` resolves at once when it started none).
+ * - The palette opens only with a target open — its rpc needs one — and `open` is never
+ *   dispatched without one. A pick lands on the outline row with that ref, or, for a ref the
+ *   outline does not list (an endpoint under a closed page), opens the node in the inspector.
+ * - `notice` is a footer line, never a toast: on a read-only target it stays as long as the screen.
+ */
+export function SurfaceRoute(props: { target?: string }) {
+  const context = usePlugin()
+  const client = context.client
+  // no model swap: one model lives as long as the route does (a deep link is openTarget on it)
+  const [model] = createSignal(
+    createSurfaceModel({
+      targets: surfaceTargetsViaRpc(client),
+      overview: (t) => surfaceOverviewViaRpc(client, t)(),
+      page: (t, ref) => surfacePageViaRpc(client, t)(ref),
+      detail: (t, ref) => surfaceDetailViaRpc(client, t)(ref),
+      palette: (t, query, limit) => surfacePaletteViaRpc(client, t)(query, limit),
+    }),
+  )
+  const [state, setState] = createSignal<SurfaceState>(model().state())
+  // the shared palette model searches through the bridge for whichever target is open (its
+  // search has no target to pass) — and opens only once one is
+  const palette = createPaletteModel({
+    search: (prefix, limit) => surfacePaletteViaRpc(client, model().state().target ?? "")(prefix, limit),
+  })
+  const [paletteState, setPaletteState] = createSignal<PaletteState>(palette.state())
+  // true while the host's dialog takes a custom ask: nothing beneath acts on what is typed into it
+  const [asking, setAsking] = createSignal(false)
+  const dims = useTerminalDimensions()
+
+  const sync = () => setState(model().state())
+  const syncPalette = () => setPaletteState(palette.state())
+  /** Repaint once the loads an action may have started have landed. */
+  const settle = () => {
+    void model().whenSettled().then(sync, sync)
+  }
+  /** One model action: the screen repaints at once, and again if the action started a load. */
+  const act = (action: SurfaceAction, ref?: string): void => {
+    model().dispatch(action, ref)
+    sync()
+    settle()
+  }
+
+  onMount(() => {
+    const d = dims()
+    model().resize({ width: d.width, height: d.height })
+    // `/surface <target>` opens the target straight away, the picker otherwise. openTarget
+    // starts the load and returns: whenSettled is the repaint hook for either path.
+    if (props.target) model().openTarget(props.target)
+    settle()
+  })
+
+  // terminal resize re-windows the model and may flip the cards layout; nothing is fetched again
+  createEffect(() => {
+    const d = dims()
+    model().resize({ width: d.width, height: d.height })
+    sync()
+  })
+
+  /** `p`: only with a target open — the palette's rpc needs one. */
+  function openPalette(): void {
+    if (model().state().target === undefined) return
+    void palette.open().then(syncPalette, syncPalette)
+  }
+
+  /** A palette pick, and a click on a card: the outline's row with that ref becomes the selection; a ref the outline does not list opens in the inspector instead. */
+  function focusOrOpen(ref: string): void {
+    if (model().focusRef(ref)) {
+      sync()
+      settle() // a shown inspector follows the selection
+      return
+    }
+    act("open", ref)
+  }
+
+  /**
+   * A custom ask: the analyst's question under the focus line every surface prompt opens with
+   * (the IDE's `[graph focus: …]` prefix), injected like any other. The host's dialog takes the
+   * text — this route has no ask bar — and owns the keys until it closes.
+   */
+  async function askCustom(focusLine: string): Promise<void> {
+    setAsking(true)
+    try {
+      const question = await context.ui.dialog.prompt({ title: "Ask the agent", description: focusLine, placeholder: "your question about this node" })
+      const text = question?.trim() ?? ""
+      if (text !== "") void runAskAgent(context, `${focusLine}\n${text}`)
+    } catch (err) {
+      console.log(`[closegraph] ask-agent prompt input failed: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setAsking(false)
+    }
+  }
+
+  /** A pick in the ops menu: every pick closes the overlay first; the prompt — when there is one — is injected as it stands. */
+  function pickOp(id: SurfaceOp): void {
+    const focusLine = surfaceOps(model().opsPrompt("explain"))?.focusLine
+    if (model().state().opsOpen === true) act("ops") // the model's toggle: a second `ops` closes the menu
+    if (focusLine === undefined) return
+    if (id === "custom") {
+      void askCustom(focusLine)
+      return
+    }
+    const prompt = model().opsPrompt(id)
+    if (prompt !== undefined) void runAskAgent(context, prompt)
+  }
+
+  // One keyboard handler with the one precedence above; every branch resolves through
+  // actionFor() over the KEYMAP constants, and a consumed key prevents the host's double-act.
+  useKeyboard((key) => {
+    // the host's dialog has the keys while a custom ask is typed
+    if (asking()) return
+
+    // palette overlay first (the graph routes' branch shape)
+    if (palette.state().open) {
+      switch (actionFor(PALETTE_KEYMAP, key)) {
+        case "up":
+          key.preventDefault()
+          palette.move(-1)
+          syncPalette()
+          break
+        case "down":
+          key.preventDefault()
+          palette.move(1)
+          syncPalette()
+          break
+        case "select": {
+          key.preventDefault()
+          const picked = palette.select()
+          syncPalette()
+          if (picked !== undefined) focusOrOpen(picked)
+          break
+        }
+        case "close":
+          key.preventDefault()
+          palette.close()
+          syncPalette()
+          break
+        case "backspace":
+          key.preventDefault()
+          void palette.backspace().then(syncPalette, syncPalette)
+          break
+        default: {
+          const typed = printable(key)
+          if (typed !== undefined) {
+            key.preventDefault()
+            void palette.type(typed).then(syncPalette, syncPalette)
+          }
+          break
+        }
+      }
+      return
+    }
+
+    // the model is read here, not the signal: a load may have landed since the last repaint
+    const s = model().state()
+
+    // help overlay: while open every key is swallowed except ? / esc, which close it
+    if (s.help !== undefined) {
+      key.preventDefault()
+      const action = actionFor(SURFACE_KEYMAP, key)
+      if (action === "help" || action === "back") act(action)
+      return
+    }
+
+    // ops menu: while open every key is swallowed — o / esc close it, an item's key picks it
+    if (s.opsOpen === true) {
+      key.preventDefault()
+      const action = actionFor(SURFACE_KEYMAP, key)
+      if (action === "ops" || action === "back") {
+        act(action)
+        return
+      }
+      const typed = printable(key)
+      const item = typed === undefined ? undefined : surfaceOps(model().opsPrompt("explain"))?.items.find((candidate) => candidate.key === typed)
+      if (item !== undefined) pickOp(item.id)
+      return
+    }
+
+    // SURFACE_KEYMAP IS the dispatch table (actionFor parity)
+    const action = actionFor(SURFACE_KEYMAP, key)
+    if (action === undefined) return
+    key.preventDefault()
+    switch (action) {
+      case "palette":
+        openPalette() // the model's palette action is a no-op — the route owns it
+        break
+      case "ops":
+        // over a node only: with nothing to act on the menu would be an empty overlay
+        if (surfaceOps(model().opsPrompt("explain")) !== undefined) act("ops")
+        break
+      case "testTip": {
+        act(action)
+        const prompt = model().testTipPrompt() // undefined when nothing is selected to test: nothing is injected
+        if (prompt !== undefined) void runAskAgent(context, prompt)
+        break
+      }
+      case "quit":
+        context.ui.router.navigate(quitDestination(context.data.session.list(), context.location?.directory))
+        break
+      default:
+        act(action)
+    }
+  })
+
+  /** One canvas row: width-pinned height-1 segments (the IDE's E7). The click handler is this route's own — the IDE's `clickSegment` closes over the IDE model. */
+  const SegmentRow = (rowProps: { row: IdeSegment[]; onItemClick: (ref: string) => void }) => (
+    <box flexDirection="row" height={1} flexShrink={0}>
+      {...rowProps.row.map((seg) => (
+        <text
+          width={seg.text.length}
+          height={1}
+          fg={seg.fg}
+          bg={seg.bg}
+          attributes={segmentAttributes(seg)}
+          onMouseDown={seg.ref !== undefined ? () => rowProps.onItemClick(seg.ref!) : undefined}
+        >
+          {seg.text}
+        </text>
+      ))}
+    </box>
+  )
+
+  const PaletteOverlay = () => (
+    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
+      <text width="100%" height={1} flexShrink={0} fg="cyan">
+        {`jump to node: ${paletteState().filter}`}
+      </text>
+      {bannerLine(paletteState().banner)}
+      <box flexDirection="column" paddingTop={0} flexGrow={1}>
+        {...paletteState().rows.map((row, i) => (
+          <box
+            flexDirection="row"
+            height={1}
+            flexShrink={0}
+            backgroundColor={row.selected ? "gray" : undefined}
+            onMouseDown={() => {
+              const p = paletteState()
+              palette.move(i - p.cursor)
+              const picked = palette.select()
+              syncPalette()
+              if (picked !== undefined) focusOrOpen(picked)
+            }}
+          >
+            <text width={3} height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
+              {row.selected ? "›" : " "}
+            </text>
+            <text height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
+              {`${row.ref}  (${row.kind})`}
+            </text>
+          </box>
+        ))}
+      </box>
+      <text width="100%" height={1} flexShrink={0} fg="gray">
+        {"type to filter · ↑/↓ move · enter jump · esc or ctrl-c close"}
+      </text>
+    </box>
+  )
+
+  /** Help: the model's title and lines, clipped to the viewport with a pinned "…" when they do not fit. */
+  const HelpOverlay = (helpProps: { help: NonNullable<SurfaceState["help"]> }) => {
+    const budget = dims().height - 2 // the title and the close line
+    const lines = helpProps.help.lines.length > budget ? [...helpProps.help.lines.slice(0, Math.max(0, budget - 1)), "…"] : helpProps.help.lines
+    return (
+      <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
+        <box flexDirection="column" paddingTop={0} flexGrow={1}>
+          <text width="100%" height={1} flexShrink={0} fg="cyan">
+            {helpProps.help.title}
+          </text>
+          {...lines.map((line) => (
+            <text width="100%" height={1} flexShrink={0}>
+              {line === "" ? " " : line}
+            </text>
+          ))}
+        </box>
+        <text width="100%" height={1} flexShrink={0} fg="gray">
+          {"? or esc close"}
+        </text>
+      </box>
+    )
+  }
+
+  /** The ops menu: the node every op is about in its title, one row per op, picked by its key or by click (there is no cursor: the model keeps none). */
+  const OpsOverlay = (opsProps: { focusLine: string; items: SurfaceOpItem[] }) => (
+    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
+      <text width="100%" height={1} flexShrink={0} fg="cyan">
+        {`operations · ${opsProps.focusLine}`}
+      </text>
+      <box flexDirection="column" paddingTop={0} flexGrow={1}>
+        {...opsProps.items.map((item) => (
+          <box flexDirection="row" height={1} flexShrink={0} onMouseDown={() => pickOp(item.id)}>
+            <text width={4} height={1} flexShrink={0} fg="cyan">
+              {`[${item.key}]`}
+            </text>
+            <text height={1} flexShrink={0}>
+              {item.label}
+            </text>
+          </box>
+        ))}
+      </box>
+      <text width="100%" height={1} flexShrink={0} fg="gray">
+        {"press a key or click an item · o or esc close"}
+      </text>
+    </box>
+  )
+
+  /**
+   * The inspector: a bordered panel beside the list, exactly as tall as the body — its `height`
+   * lines and two border rows are the model's budget (D1: character-drawn, never border* props).
+   * The border lights while the panel owns the keys; a line carrying a ref opens that node.
+   */
+  const InspectorSide = (sideProps: { border: string; rows: number }) => (
+    <box flexDirection="column" width={1} flexShrink={0}>
+      {...Array.from({ length: sideProps.rows }, () => (
+        <text width={1} height={1} flexShrink={0} fg={sideProps.border}>
+          │
+        </text>
+      ))}
+    </box>
+  )
+  const InspectorPanel = (inspProps: { inspector: NonNullable<SurfaceState["inspector"]>; hasKeys: boolean }) => {
+    const insp = inspProps.inspector
+    const border = inspProps.hasKeys ? IDE_THEME.cyan : IDE_THEME.border
+    // the title is cut to its panel so the top border stays the panel's width
+    const title = ` ${insp.title.slice(0, INSPECTOR_W - 4)} `
+    return (
+      <box flexDirection="column" width={INSPECTOR_W} flexShrink={0} backgroundColor={IDE_THEME.panel}>
+        <text width={INSPECTOR_W} height={1} flexShrink={0} fg={border}>
+          {`╭${title}${"─".repeat(INSPECTOR_W - 2 - title.length)}╮`}
+        </text>
+        <box flexDirection="row" flexShrink={0}>
+          <InspectorSide border={border} rows={insp.height} />
+          <box flexDirection="column" width={INSPECTOR_W - 2} flexShrink={0}>
+            {...insp.lines.slice(insp.scroll, insp.scroll + insp.height).map((line) => (
+              <text
+                width="100%"
+                height={1}
+                flexShrink={0}
+                fg={line.dim === true ? IDE_THEME.textMuted : undefined}
+                onMouseDown={line.ref !== undefined ? () => act("open", line.ref!) : undefined}
+              >
+                {line.text === "" ? " " : line.text}
+              </text>
+            ))}
+          </box>
+          <InspectorSide border={border} rows={insp.height} />
+        </box>
+        <text width={INSPECTOR_W} height={1} flexShrink={0} fg={border}>
+          {`╰${"─".repeat(INSPECTOR_W - 2)}╯`}
+        </text>
+      </box>
+    )
+  }
+
+  /**
+   * The list: the screen's rows — or, when the model lays the open page out as cards (a wide
+   * terminal, the cursor inside an open page), that canvas, windowed to the body around the
+   * selected card. The canvas gets the column's own width: below both card columns the composer
+   * drops the endpoint cards and counts them, and the count is said in the column's last row.
+   */
+  const ListColumn = (listProps: { s: SurfaceState; canvasWidth: number }) => {
+    const s = listProps.s
+    if (s.layout !== "cards" || s.cards === undefined) {
+      return (
+        <box flexDirection="column" flexGrow={1}>
+          {...s.rows.map((row, i) => {
+            const selected = s.windowOffset + i === s.selected
+            const fg = selected ? "black" : row.dim === true ? IDE_THEME.textMuted : undefined
+            return (
+              <box flexDirection="row" height={1} flexShrink={0} backgroundColor={selected ? "gray" : undefined}>
+                <text width={4} height={1} flexShrink={0} fg={selected ? "black" : row.dim === true ? IDE_THEME.textMuted : markerColor(row.marker)}>
+                  {(row.marker ?? "").padEnd(4) /* the family's 4-wide marker column, as the cards' titles: `!!! x` · `!   x` */}
+                </text>
+                <text height={1} flexShrink={0} fg={fg}>
+                  {`${"  ".repeat(row.depth)}${row.expandable === true ? (row.expanded === true ? "▾ " : "▸ ") : "  "}${selected ? "›" : " "} ${row.text}`}
+                </text>
+              </box>
+            )
+          })}
+        </box>
+      )
+    }
+    const { cards, wires } = cardsForPage(s.cards.page)
+    const canvas = surfaceLayout({ cards, wires, width: listProps.canvasWidth, ...(s.cards.selectedRef !== undefined ? { selectedRef: s.cards.selectedRef } : {}) })
+    const body = Math.max(1, dims().height - SURFACE_CHROME_ROWS - (canvas.undrawn > 0 ? 1 : 0))
+    const anchor = surfaceCanvasAnchor(canvas, s.cards.selectedRef, body)
+    return (
+      <box flexDirection="column" flexGrow={1} backgroundColor={IDE_THEME.background}>
+        {...canvas.rows.slice(anchor, anchor + body).map((row) => (
+          <SegmentRow row={row} onItemClick={focusOrOpen} />
+        ))}
+        {canvas.undrawn > 0 ? (
+          <text width="100%" height={1} flexShrink={0} fg={IDE_THEME.textMuted}>
+            {`+${canvas.undrawn} endpoint cards not drawn — widen the window`}
+          </text>
+        ) : (
+          []
+        )}
+      </box>
+    )
+  }
+
+  const pickerHint = "↑/↓ or j/k move · enter open target · r refresh · ? help · q quit"
+  const targetHint = "t test tip · o ops · i inspector · p palette · 1/2/3 screens · ? help · esc back"
+
+  // Signals are read INSIDE the JSX expression so every branch re-renders (D2/D3), and the view
+  // choice is ONE opaque IIFE — the transform decomposes bare nested ternaries.
+  return (
+    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
+      {(() => {
+        if (paletteState().open) return <PaletteOverlay />
+        const s = state()
+        if (s.help !== undefined) return <HelpOverlay help={s.help} />
+        if (s.opsOpen === true) {
+          const menu = surfaceOps(model().opsPrompt("explain"))
+          if (menu !== undefined) return <OpsOverlay focusLine={menu.focusLine} items={menu.items} />
+        }
+        // the card canvas fits the list's column: the inspector's width is not the canvas's to use
+        const canvasWidth = dims().width - 2 - (s.inspector !== undefined ? INSPECTOR_W : 0)
+        return (
+          <>
+            <text width="100%" height={1} flexShrink={0} fg="cyan">
+              {s.title}
+            </text>
+            <text width="100%" height={1} flexShrink={0} fg={IDE_THEME.textMuted}>
+              {s.banner === "" ? " " : s.banner}
+            </text>
+            {/* a failure is the screen's whole message: no rows, no cards, no inspector */}
+            {s.unavailable !== undefined ? (
+              <box flexDirection="column" flexGrow={1}>
+                <text width="100%" height={1} flexShrink={0} fg={BANNER_FG.unavailable}>
+                  {s.unavailable}
+                </text>
+              </box>
+            ) : (
+              <box flexDirection="row" flexGrow={1}>
+                <ListColumn s={s} canvasWidth={canvasWidth} />
+                {s.inspector !== undefined ? <InspectorPanel inspector={s.inspector} hasKeys={s.panel === "inspector"} /> : []}
+              </box>
+            )}
+            {/* the notice line keeps its row while empty: it is one of the model's four chrome rows */}
+            <text width="100%" height={1} flexShrink={0} fg={IDE_THEME.textMuted}>
+              {s.notice ?? " "}
+            </text>
+            <text width="100%" height={1} flexShrink={0} fg="gray">
+              {s.target === undefined ? pickerHint : targetHint}
+            </text>
+          </>
+        )
+      })()}
+    </box>
+  )
+}
+
 export default Plugin.define({
   id: "closegraph.tui",
   setup(context) {
@@ -2160,6 +2699,13 @@ export default Plugin.define({
     const unregisterIde = context.ui.router.register({
       name: "codegraph",
       render: (input) => <CodegraphIdeRoute initialRef={typeof input.data?.ref === "string" ? input.data.ref : undefined} />,
+    })
+    // closegraph surface plan Task 13: the attack-surface screen is the third sibling page.
+    // An optional target argument opens that target (`/surface app.acme.com`); a bare
+    // `/surface` opens the target picker.
+    const unregisterSurface = context.ui.router.register({
+      name: "surface",
+      render: (input) => <SurfaceRoute target={typeof input.data?.target === "string" ? input.data.target : undefined} />,
     })
 
     context.keymap.layer(() => ({
@@ -2182,12 +2728,22 @@ export default Plugin.define({
           run: (input) =>
             context.ui.router.navigate({ type: "plugin", name: "codegraph", data: input?.trim() ? { ref: input.trim() } : undefined }),
         },
+        {
+          id: "surface.open",
+          title: "Open CodeGraph Surface",
+          group: "CodeGraph",
+          palette: true,
+          slash: { name: "surface", arguments: true },
+          run: (input) =>
+            context.ui.router.navigate({ type: "plugin", name: "surface", data: input?.trim() ? { target: input.trim() } : undefined }),
+        },
       ],
     }))
 
     return () => {
       unregisterRoute()
       unregisterIde()
+      unregisterSurface()
     }
   },
 })
