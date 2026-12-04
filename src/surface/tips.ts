@@ -158,20 +158,26 @@ function containing(names: readonly string[], words: readonly string[]): string[
  * Some segment of the path holds one of the `words` as whole words — never as a sub-string:
  * `pin` matches `/pin` and `/2fa/pin`, not `/ping`; `reset` matches `/password-reset`, not
  * `/presets`. A segment's words are its alphanumeric runs (`password-reset` → `password`, `reset`;
- * `.env` → `env`), folded like the token, and a token may span consecutive words (`signin` —
- * `/sign-in`, `/user-sign-in`; `apidocs` — `/v3/api-docs.yaml`). A `{placeholder}` is no name.
+ * `.env` → `env`), split again where a lowercase letter meets an uppercase one (`resetPassword` →
+ * `reset`, `Password`; digits stay with their word, so `2fa` is one) and folded like the token.
+ * A single word also matches as its plain plural (`messages` for `message`, no other suffix), and a
+ * token may span consecutive words (`signin` — `/sign-in`, `/user-sign-in`; `apidocs` —
+ * `/v3/api-docs.yaml`). A `{placeholder}` is no name.
  */
 function segmentHasWord(path: string, words: readonly string[]): boolean {
   const tokens = new Set(words.map(foldName));
   const segments = path.split("/").filter((segment) => segment !== "" && !/^\{[^}]*\}$/.test(segment));
   return segments.some((segment) => {
-    const runs = segment.split(/[^\p{L}\p{N}]+/u).filter((run) => run !== "");
+    // alphanumeric runs, then camelCase: a lowercase letter followed by an uppercase one is a boundary
+    const parts = segment.split(/[^\p{L}\p{N}]+/u).flatMap((run) => run.split(/(?<=\p{Ll})(?=\p{Lu})/u)).filter((part) => part !== "");
     // every run of consecutive words, folded: `sign`, `signin` for `/sign-in`
-    for (let from = 0; from < runs.length; from++) {
+    for (let from = 0; from < parts.length; from++) {
       let compound = "";
-      for (const run of runs.slice(from)) {
-        compound += foldName(run);
-        if (tokens.has(compound)) return true;
+      for (let to = from; to < parts.length; to++) {
+        compound += foldName(parts[to]);
+        // a word on its own also matches as its plain plural
+        const plural = to === from && compound.endsWith("s") && tokens.has(compound.slice(0, -1));
+        if (plural || tokens.has(compound)) return true;
       }
     }
     return false;
@@ -593,7 +599,7 @@ export const TIP_RULES: TipRule[] = [
     when: (s) => {
       const path = endpointPath(s.node);
       // the words are whole words of a segment: `/wp-admin`, `/admin-panel`, `/internal-api`
-      if (s.node.attrs.requiresAuth === true || !segmentHasWord(path, ["admin", "manage", "dashboard", "console", "internal"])) return undefined;
+      if (s.node.attrs.requiresAuth === true || !segmentHasWord(path, ["admin", "administrator", "manage", "management", "dashboard", "console", "internal"])) return undefined;
       return { why: `\`${path}\` looks like an admin path and was never challenged (absence is not proof)` };
     },
   },
@@ -888,7 +894,7 @@ export const TIP_RULES: TipRule[] = [
     needsGoAhead: true,
     when: (s) => {
       // state-changing endpoints with a side-effect word as a whole word of a segment: `/transfer`, `/api/redeem`, `/bank-transfer`
-      const effects = s.endpoints.filter((e) => isStateChanging(e.method) && segmentHasWord(e.path, ["transfer", "withdraw", "redeem", "refund", "invite", "checkout", "cancel"]));
+      const effects = s.endpoints.filter((e) => isStateChanging(e.method) && segmentHasWord(e.path, ["transfer", "withdraw", "withdrawal", "redeem", "refund", "invite", "checkout", "cancel", "cancellation"]));
       if (effects.length === 0) return undefined;
       return { why: reminder(`calls ${effects.map((e) => `${e.method} \`${e.path}\``).join(", ")}`) };
     },
