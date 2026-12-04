@@ -21,10 +21,14 @@
  * - The selected card has the selected border and a bold title; an out-of-scope card is
  *   muted in every text colour, and still shows the selection: the analyst must see
  *   both where the cursor is and that the node is out of scope.
- * - A `calls` arrow is straight: it crosses the gutter into an endpoint card on that
- *   card's middle row, and needs a functionality card on the canvas to come from. It
- *   says which column calls, not which card — with functionalities of different heights
- *   it sits level with whichever shares its row — and it never overwrites a card cell.
+ * - A `calls` arrow leaves the functionality that calls the endpoint on that card's
+ *   middle row, turns down (or up) one gutter lane to the endpoint card's middle row and
+ *   runs into it — straight when the two share a row. The calling functionality is the
+ *   nearest functionality card before the endpoint, the order `cardsForPage` emits. Each
+ *   functionality's strokes keep to one lane that touches no other functionality's, so an
+ *   arrow always traces back to its own card, never along another's row. The gutter has
+ *   five lanes; an arrow that finds none free is not drawn and is counted in
+ *   `undrawnArrows`. Arrows are drawn after the cards and never overwrite a card cell.
  * - Below `SURFACE_WIDE_MIN` only the functionality column fits: the endpoint cards are
  *   dropped and counted in `undrawn` — disclosed, never silently missing.
  */
@@ -71,6 +75,8 @@ export interface SurfaceCanvas {
   height: number;
   /** the endpoint cards a narrow canvas could not draw */
   undrawn: number;
+  /** the calls arrows that found no gutter lane free of another functionality's strokes — disclosed, never silently missing */
+  undrawnArrows: number;
 }
 
 export const SURFACE_CARD_W = CARD_W;
@@ -174,11 +180,127 @@ function paintCard(cells: (Cell | undefined)[][], { card, x, y }: Placed, select
   });
 }
 
+// --- calls arrows: ide-layout's 4-bit stroke algebra, which is private there ---
+
+/** The arms a stroke has through one gutter cell. */
+const U = 1;
+const D = 2;
+const L = 4;
+const R = 8;
+
+/** Arm mask → glyph: the sharp box-drawing set — a glyph set's rounded corners are card chrome, not strokes. */
+const STROKES: Record<number, string> = {
+  [U]: UNICODE_GLYPHS.v,
+  [D]: UNICODE_GLYPHS.v,
+  [U | D]: UNICODE_GLYPHS.v,
+  [L]: UNICODE_GLYPHS.h,
+  [R]: UNICODE_GLYPHS.h,
+  [L | R]: UNICODE_GLYPHS.h,
+  [U | L]: "┘",
+  [U | R]: "└",
+  [D | L]: "┐",
+  [D | R]: "┌",
+  [U | D | L]: "┤",
+  [U | D | R]: "├",
+  [U | L | R]: "┴",
+  [D | L | R]: "┬",
+  [U | D | L | R]: "┼",
+};
+
+/** Where the gutter starts and where an arrowhead lands; the columns between are its lanes. */
+const GUTTER_X = SURFACE_CARD_W;
+const ARROW_X = SURFACE_CARD_W + SURFACE_GUTTER_W - 1;
+const LANES = Array.from({ length: SURFACE_GUTTER_W - 1 }, (_, i) => GUTTER_X + i);
+/** Both columns' width — the stride of a gutter cell's key, `row * DRAWN_W + col`. */
+const DRAWN_W = SURFACE_CARD_W * 2 + SURFACE_GUTTER_W;
+
+/**
+ * A functionality's strokes: its endpoints level with it straight across the gutter, its
+ * other endpoints through the vertical lane `lane` (none drawn when it is undefined).
+ */
+function strokesOf(mid: number, rows: readonly number[], lane: number | undefined): Map<number, number> {
+  const strokes = new Map<number, number>();
+  const add = (row: number, col: number, arms: number): void => {
+    const key = row * DRAWN_W + col;
+    strokes.set(key, (strokes.get(key) ?? 0) | arms);
+  };
+  for (const row of rows) {
+    if (row === mid) {
+      for (let col = GUTTER_X; col < ARROW_X; col++) add(mid, col, L | R);
+    } else if (lane !== undefined) {
+      for (let col = GUTTER_X; col < lane; col++) add(mid, col, L | R);
+      add(mid, lane, L | (row > mid ? D : U));
+      for (let r = Math.min(mid, row) + 1; r < Math.max(mid, row); r++) add(r, lane, U | D);
+      add(row, lane, R | (row > mid ? U : D));
+      for (let col = lane + 1; col < ARROW_X; col++) add(row, col, L | R);
+    }
+  }
+  return strokes;
+}
+
+/**
+ * The `calls` arrows of a wide canvas, routed one functionality at a time down the
+ * functionality column. An endpoint's functionality is the nearest functionality card
+ * before it. Its lane is the first free one counting from the endpoint column — from the
+ * functionality column when its arrows only go up — so a functionality nested inside an
+ * earlier one's span takes the lane beside it. Free is touching no other functionality's
+ * stroke: two functionalities never share a gutter cell, so no junction mixes them and
+ * every arrow traces back to its own card.
+ */
+function routeCalls(placed: Placed[]): { strokes: Map<number, number>; heads: Set<number>; undrawn: number } {
+  const calls = new Map<Placed, Placed[]>();
+  let caller: Placed | undefined;
+  for (const p of placed) {
+    if (p.card.column === 0) caller = p;
+    else if (caller !== undefined) calls.set(caller, [...(calls.get(caller) ?? []), p]);
+  }
+
+  const strokes = new Map<number, number>();
+  const ownerOf = new Map<number, Placed>();
+  const heads = new Set<number>();
+  const free = (path: Map<number, number>, owner: Placed): boolean => {
+    for (const key of path.keys()) {
+      const holder = ownerOf.get(key);
+      if (holder !== undefined && holder !== owner) return false; // another functionality's stroke is in the way
+    }
+    return true;
+  };
+  const claim = (path: Map<number, number>, owner: Placed): void => {
+    for (const [key, arms] of path) {
+      ownerOf.set(key, owner);
+      strokes.set(key, (strokes.get(key) ?? 0) | arms);
+    }
+  };
+
+  let undrawn = 0;
+  for (const [owner, endpoints] of calls) {
+    const mid = owner.y + CARD_MID_ROW;
+    const rows = endpoints.map((p) => p.y + CARD_MID_ROW);
+    const level = rows.filter((row) => row === mid);
+    const turns = rows.filter((row) => row !== mid);
+    // a level arrow always fits: its row is the functionality's own. An endpoint level with it
+    // comes after as many endpoint cards as functionality cards precede it, so no earlier
+    // lane reaches that row, and no later stroke starts above its own card
+    claim(strokesOf(mid, level, undefined), owner);
+    for (const row of level) heads.add(row);
+    if (turns.length === 0) continue;
+    const lanes = turns.every((row) => row < mid) ? LANES : [...LANES].reverse();
+    const elbows = lanes.map((lane) => strokesOf(mid, turns, lane)).find((path) => free(path, owner));
+    if (elbows === undefined) {
+      undrawn += turns.length;
+      continue;
+    }
+    claim(elbows, owner);
+    for (const row of turns) heads.add(row);
+  }
+  return { strokes, heads, undrawn };
+}
+
 export function surfaceLayout(input: SurfaceLayoutInput): SurfaceCanvas {
   const wide = input.width >= SURFACE_WIDE_MIN;
   const drawn = wide ? input.cards : input.cards.filter((card) => card.column === 0);
   const undrawn = input.cards.length - drawn.length;
-  if (drawn.length === 0) return { rows: [], width: 0, height: 0, undrawn };
+  if (drawn.length === 0) return { rows: [], width: 0, height: 0, undrawn, undrawnArrows: 0 };
 
   const width = Math.max(input.width, wide ? 2 * SURFACE_CARD_W + SURFACE_GUTTER_W : SURFACE_CARD_W);
   // cards stack top-down at the pitch, in input order, each in its own column
@@ -200,20 +322,18 @@ export function surfaceLayout(input: SurfaceLayoutInput): SurfaceCanvas {
   };
   for (const p of placed) paintCard(cells, p, p.card.ref === input.selectedRef, secondLine(p.card));
 
-  // calls arrows, straight across the gutter into each endpoint card's middle row. The
-  // first functionality card always sits at the top of its column: it is what they come from.
-  const gutterX = SURFACE_CARD_W;
-  const arrowX = SURFACE_CARD_W + SURFACE_GUTTER_W - 1;
-  if (wide && placed.some((p) => p.card.column === 0)) {
-    for (const p of placed) {
-      if (p.card.column !== 1) continue;
-      const row = p.y + CARD_MID_ROW;
-      for (let col = gutterX; col <= arrowX; col++) {
-        if (cells[row][col] !== undefined) continue; // never overwrites a card cell
-        cells[row][col] = { char: col === arrowX ? UNICODE_GLYPHS.arrowR : UNICODE_GLYPHS.h, fg: IDE_THEME.edgeCallee, bg: IDE_THEME.background };
-      }
-    }
+  const calls = wide ? routeCalls(placed) : undefined;
+  // the arrows after the cards and the arrowheads after every stroke — never over a card cell
+  for (const [key, arms] of calls?.strokes ?? []) {
+    const row = Math.floor(key / DRAWN_W);
+    const col = key % DRAWN_W;
+    if (cells[row][col] !== undefined) continue;
+    cells[row][col] = { char: STROKES[arms] ?? "·", fg: IDE_THEME.edgeCallee, bg: IDE_THEME.background };
+  }
+  for (const row of calls?.heads ?? []) {
+    if (cells[row][ARROW_X] !== undefined) continue;
+    cells[row][ARROW_X] = { char: UNICODE_GLYPHS.arrowR, fg: IDE_THEME.edgeCallee, bg: IDE_THEME.background };
   }
 
-  return { rows: toSegments(cells, width), width, height, undrawn };
+  return { rows: toSegments(cells, width), width, height, undrawn, undrawnArrows: calls?.undrawn ?? 0 };
 }
