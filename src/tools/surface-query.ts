@@ -6,8 +6,10 @@
  * tools — caps disclosed, exact totals, provenance and scope flags always explicit.
  * An endpoint also shows who reached it as which role and its tips; a
  * functionality its role matrix, its intended roles, and its endpoints' tips
- * beside its own (src/surface/render.ts). A kind this tool does not render
- * (Param, Cookie, Role) is said so — it matched, it is not "no match".
+ * beside its own (src/surface/render.ts) — a rolled-up line names the
+ * endpoint it sits on, which is where its verdict goes. A kind this tool
+ * does not render (Param, Cookie, Role) is said so — it matched, it is not
+ * "no match".
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
 import type { Info } from "@opencode/plugin/promise/tool";
@@ -114,7 +116,8 @@ function renderFunctionality(store: SurfaceStore, node: SurfaceNode, note: strin
   const evidence = (node.attrs.evidence as string[])
     .map((id) => store.observation(id))
     .filter((o): o is StoredObservation => o !== undefined);
-  // the matrix, the intent, and the leads: its endpoints' roll-up beside its own tips — never a second copy that would need its own verdict
+  // the matrix, the intent, and the leads: its endpoints' roll-up beside its own tips — never a second copy that would need its own verdict.
+  // The rolled-up lines sit on the endpoints, so each names its subject: a verdict goes to the node a line names.
   const capability = capabilityOf(store);
   const tips = tipsOf(store);
   const shown = sortTips([...rollupOf(tips, store, node.id), ...(tips.get(node.id) ?? [])]);
@@ -128,7 +131,7 @@ function renderFunctionality(store: SurfaceStore, node: SurfaceNode, note: strin
     `wired to (${wiredTo.length}): ${joinCapped(wiredTo)}`,
     `matrix: ${matrixLine(capability.byFunctionality.get(node.id), capability.roles)}`,
     intendedLine(capability.intent.get(node.id)),
-    ...tipsBlock("tips", shown, LIST_CAP, orphanVerdicts(store, tips, node.id)),
+    ...tipsBlock("tips", shown, LIST_CAP, orphanVerdicts(store, tips, node.id), { store, nodeId: node.id }),
     evidenceLine(evidence),
   ];
   return lines.join("\n");
@@ -159,8 +162,8 @@ export function createSurfaceQueryTool(surface: SurfaceService): Info {
     description:
       "Query the black-box surface graph of one target by ref: functionality `<page-url> :: <name>`, page url, endpoint `METHOD /path`, or a bare path (lists every method when ambiguous). " +
       "Every fact is observed-raw and carries provenance, evidence, and an out-of-scope flag. " +
-      "An endpoint shows who reached it as which role, and its tips — what is worth testing, each with the stored observations it rests on and the verdict posted for it; a functionality shows its role matrix, its intended roles, and its endpoints' tips beside its own. " +
-      "A tip is a nudge, never a finding: test it, then ingest the raw observations and post a verdict on the same ref. " +
+      "An endpoint shows who reached it as which role, and its tips — what is worth testing, each with the stored observations it rests on and the verdict posted for it; a functionality shows its role matrix, its intended roles, and its endpoints' tips beside its own, a rolled-up line ending with the endpoint it sits on (`[on METHOD /path]`). " +
+      "A tip is a nudge, never a finding: test it, then ingest the raw observations and post a verdict on the lead's subject — the ref printed on its line (`[on …]`; the functionality itself when the line prints none) — not on a functionality that merely shows the lead in its roll-up. " +
       "closegraph_surface_report lists what exists to query and the open leads.",
     input: {
       type: "object",

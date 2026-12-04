@@ -141,6 +141,15 @@ function tipEvidenceLine(tip: Tip): string {
   return `${EVIDENCE_INDENT}evidence (${tip.evidenceTotal}): ${ids}${hidden === "" ? "" : ` ${hidden}`}`;
 }
 
+/** A stored verdict that has no tip on its node, and the node it is stored on — its line names both. */
+export type OrphanVerdict = VerdictRecord & { readonly onRef: string };
+
+/** The functionality a tips block is shown on: it lists leads that sit on other nodes, and those name their subject. */
+export interface ShownOn {
+  readonly store: SurfaceStore;
+  readonly nodeId: string;
+}
+
 /**
  * A titled block of tips: `${title} (${tips.length})`, then the first `cap`
  * tips — a line each, and under it the observations it rests on — then
@@ -148,38 +157,56 @@ function tipEvidenceLine(tip: Tip): string {
  * after it (`orphans`, see orphanVerdicts), capped alike with a remainder of
  * their own under their lines: a tip or a verdict the cap leaves out is
  * always counted.
+ *
+ * Shown on a functionality (`shownOn`), the block lists leads that sit on
+ * other nodes: a rolled-up tip ends with `[on <ref>]`, and so does every
+ * verdict without a rule — naming the functionality itself when that is
+ * where it is stored. The functionality's own tips sit on it, the node named
+ * above, and carry no suffix; the block of an endpoint, which is its own
+ * subject, carries none at all.
  */
-export function tipsBlock(title: string, tips: readonly Tip[], cap = TIPS_CAP, orphans: readonly VerdictRecord[] = []): string[] {
+export function tipsBlock(
+  title: string,
+  tips: readonly Tip[],
+  cap = TIPS_CAP,
+  orphans: readonly OrphanVerdict[] = [],
+  shownOn?: ShownOn,
+): string[] {
+  // ` [on <ref>]` — the node a lead sits on, as the query tool resolves it; nothing in a block that is its own subject
+  const on = (subjectId: string): string => (shownOn === undefined ? "" : ` [on ${leadRef(shownOn.store, { onRef: subjectId })}]`);
+  // a functionality's own tip sits on the node named above and needs no name; a rolled-up one names its endpoint
+  const rolledUp = (tip: Tip): string => (tip.onRef === shownOn?.nodeId ? "" : on(tip.onRef));
   const lines = [`${title} (${tips.length})`];
-  for (const tip of tips.slice(0, cap)) lines.push(`${BLOCK_INDENT}${tipLine(tip)}`, tipEvidenceLine(tip));
+  for (const tip of tips.slice(0, cap)) lines.push(`${BLOCK_INDENT}${tipLine(tip)}${rolledUp(tip)}`, tipEvidenceLine(tip));
   const hiddenTips = more(cap, tips.length);
   if (hiddenTips !== "") lines.push(`${BLOCK_INDENT}${hiddenTips}`);
-  for (const verdict of orphans.slice(0, cap)) lines.push(`${BLOCK_INDENT}${orphanVerdictLine(verdict)}`);
+  for (const orphan of orphans.slice(0, cap)) lines.push(`${BLOCK_INDENT}${orphanVerdictLine(orphan)}${on(orphan.onRef)}`);
   const hiddenVerdicts = more(cap, orphans.length);
   if (hiddenVerdicts !== "") lines.push(`${EVIDENCE_INDENT}${hiddenVerdicts}`);
   return lines;
 }
 
-/** The verdicts stored on a node whose rule has no tip among `tips` — copies, so no reader reaches the store through them. */
-function orphansOn(node: SurfaceNode, tips: readonly Tip[]): VerdictRecord[] {
+/** The verdicts stored on a node whose rule has no tip among `tips`, each with that node — copies, so no reader reaches the store through them. */
+function orphansOn(node: SurfaceNode, tips: readonly Tip[]): OrphanVerdict[] {
   const rules = new Set(tips.map((tip) => tip.ruleId));
   const verdicts = node.attrs.verdicts;
   if (!Array.isArray(verdicts)) return [];
   return (verdicts as VerdictRecord[])
     .filter((verdict) => !rules.has(verdict.ruleId))
-    .map((verdict) => ({ ...verdict, evidence: [...verdict.evidence] }));
+    .map((verdict) => ({ ...verdict, evidence: [...verdict.evidence], onRef: node.id }));
 }
 
 /**
  * The verdicts a node's tips block lists beside its tips: those stored on the
  * node whose rule fired no tip there — and, for a functionality, those of the
  * endpoints it calls, which are the subjects of its roll-up (the in-scope
- * ones, as for tips: nothing names an out-of-scope node). By rule id. A
- * stored verdict is never dropped from the output: one whose rule has a tip
- * on its node sits in that tip's line, one whose rule has none is listed
- * here — and still counted when the block's cap leaves some of them out.
+ * ones, as for tips: nothing names an out-of-scope node). Each with the node
+ * it is stored on; by rule id. A stored verdict is never dropped from the
+ * output: one whose rule has a tip on its node sits in that tip's line, one
+ * whose rule has none is listed here — and still counted when the block's
+ * cap leaves some of them out.
  */
-export function orphanVerdicts(store: SurfaceStore, tips: Map<string, Tip[]>, nodeId: string): VerdictRecord[] {
+export function orphanVerdicts(store: SurfaceStore, tips: Map<string, Tip[]>, nodeId: string): OrphanVerdict[] {
   const node = store.node(nodeId);
   if (node === undefined) return [];
   const subjects: SurfaceNode[] = [node];
@@ -203,9 +230,10 @@ export function neverExercised(store: SurfaceStore, cap: Capability): number {
  * The ref a lead is followed with: `METHOD /path` for a tip on an endpoint,
  * `<pageRef> :: <name>` for one on a functionality — the query tool resolves
  * both. A subject the store no longer has prints as its exact node id, which
- * the query tool resolves first of all.
+ * the query tool resolves first of all. Only the subject is read, so a bare
+ * `onRef` serves.
  */
-export function leadRef(store: SurfaceStore, tip: Tip): string {
+export function leadRef(store: SurfaceStore, tip: Pick<Tip, "onRef">): string {
   const node = store.node(tip.onRef);
   if (node === undefined) return tip.onRef;
   return node.kind === "Functionality" ? `${node.attrs.pageRef} :: ${node.name}` : node.name;
