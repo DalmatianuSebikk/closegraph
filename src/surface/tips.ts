@@ -174,6 +174,100 @@ function looksLike(names: readonly string[], singular: string, plural: string): 
 /** The stored ids of the subject's observations that carry a fact. */
 const citing = (s: TipSubject, carries: (o: StoredObservation) => boolean): string[] => s.observations.filter(carries).map((o) => o.storedId);
 
+// ---- misconfiguration facts (design §7.6: the path, header and cache rows) ----
+
+/** A 2xx status. */
+const isSuccess = (status: number | undefined): boolean => status !== undefined && status >= 200 && status < 300;
+
+/** The endpoint's 2xx statuses (`attrs.statusSeen`, a sorted unique union). */
+function successStatuses(node: SurfaceNode): number[] {
+  const seen = node.attrs.statusSeen;
+  return Array.isArray(seen) ? seen.filter(isSuccess) : [];
+}
+
+/** `name` was in no reported header set, and at least one set was reported: known absent, not merely unknown (design §7.1). */
+const headerAbsent = (facts: EndpointFacts, name: string): boolean => facts.headerReportingCount > 0 && (facts.headerPresence[name] ?? 0) === 0;
+
+/** "2 reported header sets" — the count, pluralised. */
+const reportedSets = (count: number): string => `${count} reported header set${count === 1 ? "" : "s"}`;
+
+/** "`content-security-policy` in none of the 2 reported header sets". */
+function absentFrom(facts: EndpointFacts, name: string): string {
+  return `\`${name}\` in none of the ${reportedSets(facts.headerReportingCount)}`;
+}
+
+/** The stored ids of the observations that reported header names and none of `names`. */
+const lacking = (s: TipSubject, ...names: string[]): string[] =>
+  citing(s, (o) => o.responseSeen.headerReportingCount > 0 && names.every((name) => !o.responseSeen.headerNames.includes(name)));
+
+/** A stored url is origin + path (design §7.1), so its scheme is all it says about the transport. */
+const isHttps = (url: unknown): boolean => typeof url === "string" && /^https:/i.test(url);
+
+/** Served over HTTPS at least once. Real Endpoint nodes carry no `attrs.url`: the scheme is read off a stored observation's request url; `attrs.url` counts when a node has one. */
+const servedOverHttps = (s: TipSubject): boolean => isHttps(s.node.attrs.url) || s.observations.some((o) => isHttps(o.request.url));
+
+/** The banner headers of design §7.6: `server`, `x-powered-by`, `x-aspnet*`. */
+const isBanner = (name: string): boolean => name === "server" || name === "x-powered-by" || name.startsWith("x-aspnet");
+
+/** A value that carries a version — a digit: `nginx/1.18.0` yes, `nginx` no. */
+const hasVersion = (value: string): boolean => /\d/.test(value);
+
+/** The banner headers with the values that carry a version, `[name, values]` in header order. */
+function versionBanners(values: Record<string, string[]>): [string, string[]][] {
+  const banners: [string, string[]][] = [];
+  for (const [name, seen] of Object.entries(values)) {
+    const versions = isBanner(name) ? seen.filter(hasVersion) : [];
+    if (versions.length > 0) banners.push([name, versions]);
+  }
+  return banners;
+}
+
+const ALLOW_ORIGIN = "access-control-allow-origin";
+const ALLOW_CREDENTIALS = "access-control-allow-credentials";
+
+/** Why the CORS headers read permissive — the origin is `*` or `null`, or one is set together with `allow-credentials: true`; undefined when neither. */
+function corsWhy(values: Record<string, string[]>): string | undefined {
+  const origins = values[ALLOW_ORIGIN] ?? [];
+  if (origins.length === 0) return undefined;
+  const why: string[] = [];
+  const wildcard = origins.filter((origin) => origin === "*" || origin === "null");
+  if (wildcard.length > 0) why.push(`\`${ALLOW_ORIGIN}\` is ${quoted(wildcard)}`);
+  if ((values[ALLOW_CREDENTIALS] ?? []).some((value) => value.trim().toLowerCase() === "true")) {
+    why.push(`\`${ALLOW_ORIGIN}\` is set together with \`${ALLOW_CREDENTIALS}: true\``);
+  }
+  return why.length === 0 ? undefined : why.join("; ");
+}
+
+const CACHE_HEADERS = ["cache-control", "pragma", "expires"];
+
+/** HTML or JSON: the responses an authenticated user must not find in a shared cache. */
+const isHtmlOrJson = (mime: string): boolean => mime === "text/html" || mime === "application/json";
+
+/** `cache-control` values that carry the `public` directive, as `public, max-age=600` does. */
+const publicControls = (values: Record<string, string[]>): string[] =>
+  (values["cache-control"] ?? []).filter((value) => value.split(",").some((directive) => directive.trim().toLowerCase() === "public"));
+
+/** What the cache reading needs of a response's facts — an endpoint's or one observation's. */
+interface CacheFacts {
+  readonly headerReportingCount: number;
+  readonly headerNames: readonly string[];
+  readonly headerValues: Record<string, string[]>;
+}
+
+/** A cache header is known through a reported name or a stored value. */
+const cacheHeaderKnown = (seen: CacheFacts, name: string): boolean =>
+  seen.headerNames.includes(name) || (seen.headerValues[name] ?? []).length > 0;
+
+/** The facts read cacheable: `cache-control: public`, or no cache header at all — known only when header names were reported. */
+const isCacheable = (seen: CacheFacts): boolean =>
+  publicControls(seen.headerValues).length > 0 || (seen.headerReportingCount > 0 && !CACHE_HEADERS.some((name) => cacheHeaderKnown(seen, name)));
+
+/** The GraphQL fields of a JSON body — `query` plus `operationName` or `variables`, by folded name; undefined when it is no GraphQL document. */
+function graphqlFields(json: boolean, body: readonly string[]): string[] | undefined {
+  const names = [...new Set(body.filter((name) => ["query", "operationname", "variables"].includes(foldName(name))))];
+  return json && names.length >= 2 && names.some((name) => foldName(name) === "query") ? names : undefined;
+}
+
 // ---- the starter pack (design §7.6) ----
 
 /** A rule that fires when a param's name is one of `words` — the plain "param like …" rows. */
@@ -410,6 +504,179 @@ export const TIP_RULES: TipRule[] = [
       if (!segment && names.length === 0) return undefined;
       const what = [segment ? "an `{id}` path segment" : "", names.length === 0 ? "" : looksLike(names, "an object identifier", "object identifiers")];
       return { why: `authenticated endpoint with ${what.filter((part) => part !== "").join("; ")}` };
+    },
+  },
+
+  // misconfiguration — the admin path, sensitive paths, missing headers, banners, CORS, caching, GraphQL
+  {
+    id: "admin-path-never-challenged",
+    category: "access-control",
+    technique: "Missing authorization (admin path never challenged)",
+    cwe: "CWE-862",
+    strength: "name",
+    try: "open it without credentials",
+    subject: "endpoint",
+    when: (s) => {
+      const path = endpointPath(s.node);
+      // the words sit inside a segment: `/wp-admin`, `/management`, `/internal-api`
+      if (s.node.attrs.requiresAuth === true || !segmentHas(path, ["admin", "manage", "dashboard", "console", "internal"])) return undefined;
+      return { why: `\`${path}\` looks like an admin path and was never challenged (absence is not proof)` };
+    },
+  },
+  {
+    id: "sensitive-path-exposed",
+    category: "misconfiguration",
+    technique: "Sensitive path exposed",
+    cwe: "CWE-200",
+    strength: "evidence",
+    try: "open it, check what leaks",
+    subject: "endpoint",
+    when: (s) => {
+      const path = endpointPath(s.node);
+      // `.env` / `.git` are whole segments — `env` inside `environment` and `git` inside `digital` leak nothing;
+      // the longer words sit inside a segment too: `phpinfo.php`, `swagger-ui`, `v3/api-docs`
+      const sensitive = segmentIs(path, [".env", ".git"]) || segmentHas(path, ["actuator", "phpinfo", "debug", "console", "swagger", "api-docs"]);
+      const answered = successStatuses(s.node);
+      if (!sensitive || answered.length === 0) return undefined;
+      return {
+        why: `\`${path}\` looks like a sensitive path and answered ${answered.join(", ")}`,
+        evidence: citing(s, (o) => isSuccess(o.response?.status)),
+      };
+    },
+  },
+  {
+    id: "missing-csp",
+    category: "misconfiguration",
+    technique: "CSP absent",
+    cwe: "CWE-693",
+    strength: "evidence",
+    try: "confirm the header is missing on every HTML response",
+    subject: "endpoint",
+    when: (s) => {
+      if (!s.facts.contentTypes.includes("text/html") || !headerAbsent(s.facts, "content-security-policy")) return undefined;
+      return { why: `\`text/html\` seen; ${absentFrom(s.facts, "content-security-policy")}`, evidence: lacking(s, "content-security-policy") };
+    },
+  },
+  {
+    id: "missing-nosniff",
+    category: "misconfiguration",
+    technique: "MIME sniffing not disabled",
+    cwe: "CWE-16",
+    strength: "evidence",
+    try: "confirm the header is missing on every response",
+    subject: "endpoint",
+    when: (s) => {
+      if (!headerAbsent(s.facts, "x-content-type-options")) return undefined;
+      return { why: absentFrom(s.facts, "x-content-type-options"), evidence: lacking(s, "x-content-type-options") };
+    },
+  },
+  {
+    id: "missing-frame-protection",
+    category: "misconfiguration",
+    technique: "clickjacking",
+    cwe: "CWE-1021",
+    strength: "evidence",
+    try: "try framing it",
+    subject: "endpoint",
+    when: (s) => {
+      if (!s.facts.contentTypes.includes("text/html") || !headerAbsent(s.facts, "x-frame-options") || !headerAbsent(s.facts, "content-security-policy")) {
+        return undefined;
+      }
+      return {
+        why: `\`text/html\` seen; neither \`x-frame-options\` nor \`content-security-policy\` in any of the ${reportedSets(s.facts.headerReportingCount)}`,
+        evidence: lacking(s, "x-frame-options", "content-security-policy"),
+      };
+    },
+  },
+  {
+    id: "missing-hsts",
+    category: "misconfiguration",
+    technique: "HSTS absent (if served over HTTPS)",
+    cwe: "CWE-319",
+    strength: "evidence",
+    try: "confirm the header is missing on every HTTPS response",
+    subject: "endpoint",
+    when: (s) => {
+      if (!headerAbsent(s.facts, "strict-transport-security") || !servedOverHttps(s)) return undefined;
+      return {
+        why: `${absentFrom(s.facts, "strict-transport-security")}, served over HTTPS`,
+        evidence: citing(s, (o) => isHttps(o.request.url) && o.responseSeen.headerReportingCount > 0 && !o.responseSeen.headerNames.includes("strict-transport-security")),
+      };
+    },
+  },
+  {
+    id: "version-banner",
+    category: "misconfiguration",
+    technique: "version disclosure",
+    cwe: "CWE-200",
+    strength: "evidence",
+    try: "match the version to known vulnerabilities",
+    subject: "endpoint",
+    when: (s) => {
+      const banners = versionBanners(s.facts.headerValues);
+      if (banners.length === 0) return undefined;
+      return {
+        why: banners.map(([name, versions]) => `\`${name}\` is ${quoted(versions)}`).join("; "),
+        evidence: citing(s, (o) => versionBanners(o.responseSeen.headerValues).length > 0),
+      };
+    },
+  },
+  {
+    id: "cors-permissive",
+    category: "misconfiguration",
+    technique: "CORS",
+    cwe: "CWE-942",
+    strength: "evidence",
+    try: "try a foreign origin with credentials",
+    subject: "endpoint",
+    when: (s) => {
+      const why = corsWhy(s.facts.headerValues);
+      return why === undefined ? undefined : { why, evidence: citing(s, (o) => corsWhy(o.responseSeen.headerValues) !== undefined) };
+    },
+  },
+  {
+    id: "sensitive-response-cacheable",
+    category: "misconfiguration",
+    technique: "Sensitive response cacheable",
+    cwe: "CWE-525",
+    strength: "evidence",
+    try: "check caches store authenticated content",
+    subject: "endpoint",
+    when: (s) => {
+      const challenged = s.node.attrs.requiresAuth === true;
+      const types = s.facts.contentTypes.filter(isHtmlOrJson);
+      // authenticated = challenged, or cookies were seen on the endpoint
+      if ((!challenged && s.cookies.length === 0) || types.length === 0 || !isCacheable(s.facts)) return undefined;
+      const controls = publicControls(s.facts.headerValues);
+      return {
+        why: [
+          `authenticated (${challenged ? "challenged" : `${quoted(s.cookies)} seen`})`,
+          `${quoted(types)} seen`,
+          controls.length > 0 ? `\`cache-control\` is ${quoted(controls)}` : `no cache header in any of the ${reportedSets(s.facts.headerReportingCount)}`,
+        ].join("; "),
+        evidence: citing(s, (o) => isCacheable(o.responseSeen)),
+      };
+    },
+  },
+  {
+    id: "graphql-introspection",
+    category: "misconfiguration",
+    technique: "looks like GraphQL",
+    strength: "evidence",
+    try: "try introspection, batching, field-level auth",
+    subject: "endpoint",
+    when: (s) => {
+      const names = graphqlFields(
+        s.facts.requestContentTypes.includes("application/json"),
+        s.params.filter((p) => p.location === "body").map((p) => p.name),
+      );
+      if (names === undefined) return undefined;
+      return {
+        why: `JSON body with ${quoted(names)}`,
+        evidence: citing(s, (o) =>
+          graphqlFields(mimeOf(o.request.contentType) === "application/json", (o.params ?? []).filter((p) => p.in === "body").map((p) => p.name)) !== undefined,
+        ),
+      };
     },
   },
 ];
