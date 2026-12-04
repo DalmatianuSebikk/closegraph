@@ -197,6 +197,7 @@ export interface ResponseSeen {
 }
 
 /** `request.url` and `pageUrl` are stored reduced to origin + path (stripToOriginPath);
+ *  `request.contentType` is stored as its MIME alone (mimeOf — parameters never reach storage);
  *  `response` carries only `status` — every other response fact lives in `responseSeen`. */
 export interface StoredObservation extends Observation {
   /** `${method}|${normalizedPath}|${sorted "${location}:${name}" params}|${status ?? ""}|${normalizedRole ?? ""}` */

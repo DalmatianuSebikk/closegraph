@@ -7,6 +7,7 @@
 import { inScope, type SurfaceStore } from "./store";
 import {
   authRequired,
+  mimeOf,
   normalizeEndpointPath,
   normalizePageUrl,
   normalizeRoleName,
@@ -163,6 +164,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     const method = obs.request.method.trim().toUpperCase();
     const url = stripToOriginPath(obs.request.url);
     const path = normalizeEndpointPath(urlPathname(obs.request.url));
+    const requestMime = mimeOf(obs.request.contentType);
     const sanitized = obs.response === undefined ? undefined : sanitizeResponse(obs.response);
     const signature = observationSignature(method, path, obs);
     const existingStoredId = signatureIndex.get(signature);
@@ -170,16 +172,17 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     signatureIndex.set(signature, storedId);
     rawToStored.set(obs.id, storedId);
     // An explicit field list, never a spread of the raw observation: urls are
-    // reduced to origin + path, and the response contributes only its status —
-    // every other response fact goes through responseSeen (allowlisted). params
-    // and cookies are copied field by field too: a param is a name and a
+    // reduced to origin + path, the request content type to its MIME (design
+    // §7.1), and the response contributes only its status — every other
+    // response fact goes through responseSeen (allowlisted). params and
+    // cookies are copied field by field too: a param is a name and a
     // location, a cookie is a name — an undocumented `value` never reaches
     // storage, whatever the tool host did or did not strip.
     const stored: StoredObservation = {
       id: obs.id,
       source: obs.source,
       ...(obs.pageUrl === undefined ? {} : { pageUrl: stripToOriginPath(obs.pageUrl) }),
-      request: { method, url, ...(obs.request.contentType === undefined ? {} : { contentType: obs.request.contentType }) },
+      request: { method, url, ...(requestMime === undefined ? {} : { contentType: requestMime }) },
       ...(obs.as === undefined ? {} : { as: { role: normalizeRoleName(obs.as.role) } }),
       ...(obs.params === undefined ? {} : { params: obs.params.map((p) => ({ name: p.name, in: p.in })) }),
       ...(obs.response === undefined ? {} : { response: { status: obs.response.status } }),
