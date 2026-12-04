@@ -6,6 +6,9 @@
 import { Rpc } from "@opencode/plugin";
 import type { GraphNode } from "../src/graph/types.js";
 import type { RiskBucket } from "../src/view/risk.js";
+import type { Cell } from "../src/surface/capability.js";
+import type { TipMarker } from "../src/surface/tips.js";
+import type { VerdictOutcome } from "../src/surface/types.js";
 
 export type GraphSource = "built" | "snapshot";
 export type GraphStaleness = "fresh" | "unknown";
@@ -151,12 +154,269 @@ export type FileSourcePayload =
   | NotFoundPayload
   | UnavailablePayload;
 
+// ---------------------------------------------------------------------------
+// Surface (the black-box attack surface): the five methods the TUI's /surface
+// route reads. Every success payload of one target carries the envelope below —
+// the surface's equivalent of the graph's Provenance. Absent optional fields
+// are OMITTED, never undefined-valued: the host's output validation rejects
+// those. Every cap is paired with its exact total.
+// ---------------------------------------------------------------------------
+
+/** A row marker, the IDE's vocabulary: `!!!` an open role gap or a confirmed tip · `!!` an open evidence-backed tip · `!` open name-based tips only · `` nothing open. */
+export type SurfaceMarker = TipMarker;
+/** A role's cell on an endpoint or a functionality: `ok` · `denied` · `~` partial · `?` never exercised as that role (a deliberate cell, never an error). */
+export type SurfaceCell = Cell;
+export type SurfaceVerdictOutcome = VerdictOutcome;
+
+/**
+ * The ref of a surface row is whatever `surfaceDetail` accepts for it: a page's
+ * url, a functionality's `<pageRef> :: <name>`, an endpoint's `METHOD /path`.
+ */
+export interface SurfaceEnvelope {
+  /** normalizeTarget(input): the hostname, with its port when non-default. */
+  target: string;
+  /** The last ingest's time; null when the target was never ingested, or opens read-only. */
+  lastIngest: string | null;
+  /** The target's scope rules (url prefixes); empty = everything recorded is in scope. */
+  scope: string[];
+  /** The snapshot was written by a newer closegraph: it opens empty and is never replaced. */
+  readOnly?: true;
+}
+
+export interface SurfaceTargetRow {
+  target: string;
+  pages: number;
+  functionalities: number;
+  endpoints: number;
+  lastIngest: string | null;
+  /** Present when the counts read zero only because this version cannot open the snapshot. */
+  readOnly?: true;
+}
+
+export interface SurfaceTargetsPayload {
+  /** Every ingested target, sorted. */
+  targets: SurfaceTargetRow[];
+}
+
+export interface SurfaceOverviewCounts {
+  pages: number;
+  functionalities: number;
+  endpoints: number;
+  params: number;
+  cookies: number;
+  roles: number;
+  /** Every tip of the target, tested or not. */
+  tips: number;
+  /** The tips still worth a look (not-exploitable ones excluded). */
+  openLeads: number;
+  /** Verdicts stored on the target, by outcome. */
+  confirmed: number;
+  notExploitable: number;
+  inconclusive: number;
+}
+
+export interface SurfaceRole {
+  /** The bare role name. */
+  name: string;
+  /** Analyst-declared; higher means more privileged. Absent = no order. */
+  rank?: number;
+  origin: "given" | "agent-created";
+}
+
+export interface SurfacePageRow {
+  ref: string;
+  /** Host + path of the url: `shop.example.com/app`. */
+  name: string;
+  url: string;
+  functionalities: number;
+  /** Every endpoint the page's functionalities call, each once. */
+  endpoints: number;
+  /** The strongest marker beneath the page. */
+  marker: SurfaceMarker;
+  outOfScope: boolean;
+}
+
+export interface SurfaceMatrixCell {
+  role: string;
+  cell: SurfaceCell;
+}
+
+export interface SurfaceFunctionalityRow {
+  ref: string;
+  name: string;
+  /** The ref of the page it sits on. */
+  pageRef: string;
+  /** The strongest marker beneath the functionality, its endpoints' included. */
+  marker: SurfaceMarker;
+  outOfScope: boolean;
+  /** The access claim; both absent when the functionality has none. */
+  intendedRoles?: string[];
+  intendedProvenance?: "declared" | "agent-inferred";
+  /** One cell per known role, in matrix order (rank descending, unranked last, then name). */
+  matrix: SurfaceMatrixCell[];
+}
+
+export interface SurfaceLead {
+  /** The lead's subject — the node a verdict goes to, and what `surfaceDetail` opens. */
+  ref: string;
+  marker: SurfaceMarker;
+  ruleId: string;
+  technique: string;
+  /** What the tip rests on. */
+  why: string;
+  /** The technique to attempt. */
+  try: string;
+  cwe?: string;
+  /** The verdict posted for it; absent while untested. */
+  outcome?: SurfaceVerdictOutcome;
+  /** The technique needs the analyst's explicit go-ahead before anything is sent. */
+  needsGoAhead: boolean;
+  stateChanging: boolean;
+}
+
+export interface SurfaceOverviewPayload extends SurfaceEnvelope {
+  counts: SurfaceOverviewCounts;
+  /** Every role in matrix order. */
+  roles: SurfaceRole[];
+  pages: SurfacePageRow[];
+  /** Every functionality, in page order, then by name — the outline, the leads and the matrix screens read them. */
+  functionalities: SurfaceFunctionalityRow[];
+  /** Every OPEN lead in tip order; NOT capped — the view windows. */
+  leads: SurfaceLead[];
+}
+
+export interface SurfaceParamChip {
+  name: string;
+  /** query · body · header · path · cookie (the endpoint's cookies are chips too). */
+  location: string;
+}
+
+export interface SurfaceEndpointCard {
+  ref: string;
+  method: string;
+  path: string;
+  marker: SurfaceMarker;
+  params: SurfaceParamChip[];
+  requiresAuth: boolean;
+  /** Who reached it as which role: `admin ok (200 ×2) · viewer ?`. */
+  roles: string;
+  outOfScope: boolean;
+  stateChanging: boolean;
+  /** The tips on the endpoint. */
+  tips: number;
+}
+
+export interface SurfacePageFunctionality {
+  ref: string;
+  name: string;
+  description?: string;
+  marker: SurfaceMarker;
+  outOfScope: boolean;
+  /** The access claim; the three fields are absent when the functionality has none. */
+  intendedRoles?: string[];
+  intendedProvenance?: "declared" | "agent-inferred";
+  intendedBecause?: string;
+  /** One cell per known role, in matrix order. */
+  matrix: SurfaceMatrixCell[];
+  /** The functionalities wired to it (`wires` edges), by ref. */
+  wiredTo: { ref: string; name: string }[];
+  /** The endpoints it calls (`calls` edges), by name. */
+  endpoints: SurfaceEndpointCard[];
+}
+
+export interface SurfacePagePayload extends SurfaceEnvelope {
+  page: { ref: string; name: string; url: string };
+  functionalities: SurfacePageFunctionality[];
+}
+
+export interface SurfaceTipRow {
+  marker: SurfaceMarker;
+  ruleId: string;
+  technique: string;
+  why: string;
+  try: string;
+  cwe?: string;
+  /** The lead's subject: the endpoint, also when the detail is a functionality. */
+  onRef: string;
+  /** The verdict posted for it; both absent while untested. */
+  outcome?: SurfaceVerdictOutcome;
+  note?: string;
+  needsGoAhead: boolean;
+  stateChanging: boolean;
+}
+
+/** A stored verdict, and the node it is stored on — a functionality's detail lists its endpoints' too. */
+export interface SurfaceVerdict {
+  ruleId: string;
+  outcome: SurfaceVerdictOutcome;
+  note?: string;
+  /** The stored observation ids the verdict cites. */
+  evidence: string[];
+  firstSeen: string;
+  lastSeen: string;
+  onRef: string;
+}
+
+export interface SurfaceDetailPayload extends SurfaceEnvelope {
+  /** The ref that opens this node again (the same form the palette and the rows carry). */
+  ref: string;
+  kind: "Page" | "Functionality" | "Endpoint" | "Param" | "Cookie" | "Role";
+  /** `METHOD /path` for an endpoint, a functionality's name, a page's url, a role's bare name. */
+  name: string;
+  /** The node's target-scoped identity (its node id without the `Kind:` prefix). */
+  qualifiedName: string;
+  /** `observed` · `openapi` · `agent-inferred` · `declared`. */
+  provenance: string;
+  /** Flagged by the scope rules; recorded, never dropped — and never a lead to test. */
+  outOfScope: boolean;
+  /** The query tool's own fact lines for this kind. */
+  facts: string[];
+  /** Endpoints only: the tool's roles line (`admin ok (200 ×2) · viewer ?`; `— (no roles recorded)` when no role was ever tagged). A functionality's roles view is its matrix line, one of its facts. */
+  rolesLine?: string;
+  /** A functionality's access claim. */
+  intended?: { roles: string[]; provenance: "declared" | "agent-inferred"; because: string };
+  /** At most 10 shown; `total` is the exact count. */
+  tips: { total: number; shown: SurfaceTipRow[] };
+  /** Every verdict the node's tips can show, each naming the node it is stored on. */
+  verdicts: SurfaceVerdict[];
+  /** The stored observations the node rests on: at most 10 ids, `total` the exact count. */
+  evidence: { total: number; ids: string[] };
+}
+
+export interface SurfacePaletteMatch {
+  ref: string;
+  kind: "Page" | "Functionality" | "Endpoint";
+}
+
+/** `matches` is capped (20 unless the input sends a `limit`); `total` is the exact count before the cap. */
+export interface SurfacePalettePayload extends SurfaceEnvelope {
+  matches: SurfacePaletteMatch[];
+  total: number;
+}
+
+/**
+ * A surface miss. An unknown target: `ambiguous` is empty and `suggestions`
+ * names the targets that exist. An unknown or ambiguous ref on a known target:
+ * `suggestions` is empty, and `ambiguous` names every endpoint a bare path
+ * matched. (The graph's NotFoundPayload carries a boolean here.)
+ */
+export interface SurfaceNotFoundPayload {
+  error: "not-found";
+  ambiguous: string[];
+  suggestions: string[];
+}
+
 const object = { type: "object" } as const;
 
 /** Optional per-call graph root (shared services): the TUI sends its own
  *  directory; the server resolves one GraphService per root. Optional so
  *  legacy callers without a root keep the setup-default service. */
 const rootProperty = { root: { type: "string" } } as const;
+/** The surface methods' inputs: a target on every one, a ref or a query where a node is asked for. */
+const targetProperty = { target: { type: "string" } } as const;
+const refProperty = { ref: { type: "string" } } as const;
+const surfaceTargetInput = { type: "object", properties: { ...targetProperty }, required: ["target"], additionalProperties: false } as const;
+const surfaceRefInput = { type: "object", properties: { ...targetProperty, ...refProperty }, required: ["target", "ref"], additionalProperties: false } as const;
 
 export const closegraphRpc = {
   id: "closegraph",
@@ -212,6 +472,20 @@ export const closegraphRpc = {
         type: "object",
         properties: { ref: { type: "string" }, ...rootProperty },
         required: ["ref"],
+        additionalProperties: false,
+      },
+      output: object,
+    },
+    // ---- the surface: every input a closed object; the payload types above are the contract ----
+    surfaceTargets: { input: { type: "object", properties: {}, additionalProperties: false }, output: object },
+    surfaceOverview: { input: surfaceTargetInput, output: object },
+    surfacePage: { input: surfaceRefInput, output: object },
+    surfaceDetail: { input: surfaceRefInput, output: object },
+    surfacePalette: {
+      input: {
+        type: "object",
+        properties: { ...targetProperty, query: { type: "string" }, limit: { type: "number" } },
+        required: ["target"],
         additionalProperties: false,
       },
       output: object,

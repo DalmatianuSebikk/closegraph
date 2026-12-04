@@ -27,29 +27,29 @@ import type {
   UnavailablePayload,
 } from "../rpc/index.js";
 
-/** The framework passes (input, ctx); schemas validate input before we see it. */
-interface RpcContext {
+/** The framework passes (input, ctx); schemas validate input before we see it. Shared with the surface handlers (./surface-rpc-methods.ts). */
+export interface RpcContext {
   signal?: AbortSignal;
 }
 
-type Handler<O> = (input: unknown, ctx: RpcContext) => Promise<O>;
+export type Handler<O> = (input: unknown, ctx: RpcContext) => Promise<O>;
 
 /** Defensive re-check of one required string field (the schema gate runs first; this is the belt). */
-function stringField(input: unknown, key: string): string {
+export function stringField(input: unknown, key: string): string {
   if (typeof input !== "object" || input === null) throw new TypeError(`rpc input must be an object with a "${key}" string`);
   const value = (input as Record<string, unknown>)[key];
   if (typeof value !== "string") throw new TypeError(`rpc input "${key}" must be a string`);
   return value;
 }
 
-function optionalNumberField(input: unknown, key: string): number | undefined {
+export function optionalNumberField(input: unknown, key: string): number | undefined {
   const value = (input as Record<string, unknown>)[key];
   if (value === undefined) return undefined;
   if (typeof value !== "number") throw new TypeError(`rpc input "${key}" must be a number`);
   return value;
 }
 
-function optionalStringField(input: unknown, key: string): string | undefined {
+export function optionalStringField(input: unknown, key: string): string | undefined {
   const value = (input as Record<string, unknown>)[key];
   if (value === undefined || value === "") return undefined;
   if (typeof value !== "string") throw new TypeError(`rpc input "${key}" must be a string`);

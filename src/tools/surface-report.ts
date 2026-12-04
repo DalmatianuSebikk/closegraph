@@ -35,7 +35,8 @@ interface SurfaceCounts {
   methods: Record<string, number>;
 }
 
-function counts(store: SurfaceStore): SurfaceCounts {
+/** A target's kind counts and what follows from them. Shared with the surface RPC (src/surface-rpc-methods.ts): the targets listing and the overview count the same way. */
+export function counts(store: SurfaceStore): SurfaceCounts {
   const endpoints = store.nodesOf("Endpoint");
   const methods: Record<string, number> = {};
   for (const e of endpoints) {
@@ -57,7 +58,7 @@ function counts(store: SurfaceStore): SurfaceCounts {
 }
 
 /** Every verdict stored on the target, by outcome. A verdict attaches to an Endpoint or a Functionality node alone (derive.ts). */
-function testedCounts(store: SurfaceStore): Record<VerdictOutcome, number> {
+export function testedCounts(store: SurfaceStore): Record<VerdictOutcome, number> {
   const counts: Record<VerdictOutcome, number> = { confirmed: 0, "not-exploitable": 0, inconclusive: 0 };
   for (const kind of ["Endpoint", "Functionality"] as const) {
     for (const node of store.nodesOf(kind)) {

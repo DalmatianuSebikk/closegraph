@@ -25,6 +25,16 @@ export interface PaletteState {
   source: "built" | "snapshot";
 }
 
+/**
+ * A search result shaped like the graph palette's, from another index: the
+ * surface palette (surfacePalette rpc) lists matches with a `kind` too, and
+ * has no staleness to report — its source is always the live store. Structural,
+ * so the model serves both without importing the surface contract.
+ */
+export type PaletteSearchLike =
+  | { matches: readonly { ref: string; kind: string }[]; staleness?: "fresh" | "unknown"; source?: "built" | "snapshot" }
+  | { error: "unavailable"; message: string };
+
 export const PALETTE_ACTIONS = ["up", "down", "select", "backspace", "close"] as const;
 export type PaletteAction = (typeof PALETTE_ACTIONS)[number];
 /** Movement is arrows-ONLY: j/k are filter characters, not navigation (fix Important 3).
@@ -41,7 +51,7 @@ export const PALETTE_KEYMAP: Record<PaletteAction, readonly string[]> = {
 const MATCH_LIMIT = 20;
 
 export function createPaletteModel(deps: {
-  search: (prefix: string, limit: number) => Promise<PaletteSearchPayload>;
+  search: (prefix: string, limit: number) => Promise<PaletteSearchPayload | PaletteSearchLike>;
 }) {
   let open = false;
   let filter = "";
@@ -70,7 +80,8 @@ export function createPaletteModel(deps: {
       // staleness banner itself — never silently drop it while open. Source rides
       // along for the overlay's (snapshot) title suffix (M2).
       banner = payload.staleness === "unknown" ? bannerUnknownFreshness() : bannerNone();
-      source = payload.source;
+      // a payload with no source to report (the surface palette) reads as the live store
+      source = payload.source ?? "built";
       matches = payload.matches.map((m) => ({ ref: m.ref, kind: m.kind }));
       cursor = 0;
     } catch (err) {

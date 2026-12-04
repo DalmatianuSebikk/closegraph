@@ -213,7 +213,8 @@ function isIdParam(name: string): boolean {
 const isXml = (mime: string | undefined): boolean =>
   mime !== undefined && (mime === "application/xml" || mime === "text/xml" || mime.endsWith("+xml"));
 
-const isStateChanging = (method: unknown): boolean => STATE_CHANGING.has(String(method).toUpperCase());
+/** The endpoint's method is POST/PUT/PATCH/DELETE (any case) — the design's §7.10 rule; exported for the surface RPC's endpoint cards. */
+export const isStateChanging = (method: unknown): boolean => STATE_CHANGING.has(String(method).toUpperCase());
 const endpointPath = (node: SurfaceNode): string => (typeof node.attrs.path === "string" ? node.attrs.path : "");
 
 // ---- why texts ----

@@ -12,6 +12,7 @@ import { createSurfaceQueryTool } from "./tools/surface-query.js";
 import { createSurfaceReportTool } from "./tools/surface-report.js";
 import { createSurfaceService, type SurfaceService } from "./surface/surface-service.js";
 import { createRpcHandlers } from "./rpc-methods.js";
+import { createSurfaceRpcHandlers } from "./surface-rpc-methods.js";
 import { closegraphRpc } from "../rpc/index.js";
 
 /**
@@ -78,8 +79,12 @@ export default Plugin.define({
       },
     };
 
+    // ONE surface service for the whole plugin: the surface tools and the five
+    // surface rpc methods read (and the tools write) the same per-target handles,
+    // so the TUI shows what the agent ingested without a round trip through storage
+    const surface = createSurfaceService(context.storage);
     const reg = await context.tool.transform((editor) => {
-      for (const tool of createTools(scope, createSurfaceService(context.storage))) editor.add(tool);
+      for (const tool of createTools(scope, surface)) editor.add(tool);
     });
     // confirm through the live registry, not just what we pushed
     const registered = await context.tool.list();
@@ -88,7 +93,7 @@ export default Plugin.define({
     if (names.length === 0) {
       console.error("[closegraph] no tools registered — transform did not apply?");
     }
-    const rpcReg = await context.rpc.register(closegraphRpc, createRpcHandlers(pool));
+    const rpcReg = await context.rpc.register(closegraphRpc, { ...createRpcHandlers(pool), ...createSurfaceRpcHandlers(surface) });
     console.log(`[closegraph] registered rpc methods: ${Object.keys(closegraphRpc.methods).join(", ")}`);
     return () => {
       reg.dispose();
