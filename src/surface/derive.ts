@@ -60,8 +60,8 @@ const VERDICTS_CAP = 20;
  * The whole-call gate, run before the store is touched in any way: duplicate
  * observation ids · a scope rule carrying a query string or fragment · a
  * response header value outside the allowlist · a blank `as.role` or role
- * name · a `rank` on a role not declared as given · an access claim without
- * roles · a verdict claim without ref or ruleId.
+ * name · a `rank` on a role not declared as given, or one that is not a finite
+ * number · an access claim without roles · a verdict claim without ref or ruleId.
  */
 export function validateIngest(input: IngestInput): void {
   const seenIds = new Set<string>();
@@ -78,11 +78,15 @@ export function validateIngest(input: IngestInput): void {
   for (const obs of input.observations) {
     if (obs.as !== undefined) normalizeRoleName(obs.as.role);
   }
-  // ranks are the analyst's alone — the agent must not invent them
+  // ranks are the analyst's alone — the agent must not invent them — and a rank is a
+  // finite number: NaN and ±Infinity are numbers to typeof and would reach the matrix order
   for (const role of input.roles ?? []) {
     const name = normalizeRoleName(role.name);
     if (role.rank !== undefined && role.origin !== "given") {
       throw new Error(`rank is analyst-declared only (role ${name})`);
+    }
+    if (role.rank !== undefined && !Number.isFinite(role.rank)) {
+      throw new Error(`rank must be a finite number (role ${name})`);
     }
   }
   for (const claim of input.claims?.access ?? []) {

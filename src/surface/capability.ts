@@ -256,7 +256,9 @@ function statOf(t: PairTally): [string, EndpointRoleStat] {
   return [t.role, { role: t.role, ok: t.ok, denied: t.denied, other: t.other, statuses }];
 }
 
-/** Every Role node in matrix order: rank descending, unranked last, then name. */
+/** Every Role node in matrix order: rank descending, unranked last, then name. A stored rank
+ *  that is not a finite number (NaN, ±Infinity) reads as no rank — it would otherwise print as
+ *  one and poison the comparator. */
 function rolesOf(store: SurfaceStore): RoleInfo[] {
   const prefix = `${store.target}|role:`;
   return store
@@ -265,7 +267,7 @@ function rolesOf(store: SurfaceStore): RoleInfo[] {
       const rank = node.attrs.rank;
       return {
         name: node.qualifiedName.slice(prefix.length),
-        ...(typeof rank === "number" ? { rank } : {}),
+        ...(typeof rank === "number" && Number.isFinite(rank) ? { rank } : {}),
         origin: node.attrs.origin === "given" ? "given" : "agent-created",
       };
     })
