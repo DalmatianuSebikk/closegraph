@@ -4,6 +4,10 @@
  * `url :: name` > page url > `METHOD /path` > bare path with disambiguation)
  * and renders the node's facts with the same honesty rules as the code-graph
  * tools — caps disclosed, exact totals, provenance and scope flags always explicit.
+ * An endpoint also shows who reached it as which role and its tips; a
+ * functionality its role matrix, its intended roles, and its endpoints' tips
+ * beside its own (src/surface/render.ts). A kind this tool does not render
+ * (Param, Cookie, Role) is said so — it matched, it is not "no match".
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
 import type { Info } from "@opencode/plugin/promise/tool";
@@ -11,6 +15,9 @@ import { readOnlyNote, type SurfaceService } from "../surface/surface-service.js
 import type { SurfaceStore } from "../surface/store.js";
 import { normalizeEndpointPath, normalizeTarget } from "../surface/normalize.js";
 import { resolveSurfaceRef } from "../surface/resolve.js";
+import { capabilityOf, tipsOf } from "../surface/derived.js";
+import { intendedLine, matrixLine, orphanVerdicts, rolesLine, tipsBlock, untaggedLine } from "../surface/render.js";
+import { rollupOf, sortTips } from "../surface/tips.js";
 import type { SurfaceEdge, SurfaceNode, StoredObservation } from "../surface/types.js";
 
 /** Every rendered list caps at 10 with the hidden count disclosed. */
@@ -67,6 +74,10 @@ function renderEndpoint(store: SurfaceStore, node: SurfaceNode, note: string): s
     .map(fnRef)
     .sort();
   const evidence = store.observations().filter((o) => o.endpointQn === node.qualifiedName);
+  // who reached it, as which role, and what is worth trying — derived, never stored
+  const capability = capabilityOf(store);
+  const tips = tipsOf(store);
+  const untagged = untaggedLine(capability.untagged.get(node.id) ?? 0);
 
   const paramEntries = [
     ...params.map((p) => `${p.name} (${p.attrs.location})`),
@@ -79,6 +90,9 @@ function renderEndpoint(store: SurfaceStore, node: SurfaceNode, note: string): s
     paramEntries.length > 0 ? `params (${paramEntries.length}): ${paramEntries.join(", ")}` : "params: —",
     cookies.length > 0 ? `cookies: ${cookies.map((c) => c.name).join(", ")}` : "cookies: —",
     requiresAuthLine(node),
+    `roles: ${rolesLine(capability.byEndpoint.get(node.id), capability.roles)}`,
+    ...(untagged === undefined ? [] : [untagged]),
+    ...tipsBlock("tips", tips.get(node.id) ?? [], LIST_CAP, orphanVerdicts(store, tips, node.id)),
     calledBy.length > 0 ? `called by functionalities: ${joinCapped(calledBy)}` : "called by functionalities: —",
     evidenceLine(evidence),
     `out of scope: ${node.outOfScope ? "yes" : "no"}`,
@@ -100,6 +114,10 @@ function renderFunctionality(store: SurfaceStore, node: SurfaceNode, note: strin
   const evidence = (node.attrs.evidence as string[])
     .map((id) => store.observation(id))
     .filter((o): o is StoredObservation => o !== undefined);
+  // the matrix, the intent, and the leads: its endpoints' roll-up beside its own tips — never a second copy that would need its own verdict
+  const capability = capabilityOf(store);
+  const tips = tipsOf(store);
+  const shown = sortTips([...rollupOf(tips, store, node.id), ...(tips.get(node.id) ?? [])]);
 
   const lines = [
     headerLine(store, note),
@@ -108,6 +126,9 @@ function renderFunctionality(store: SurfaceStore, node: SurfaceNode, note: strin
     ...(node.attrs.description ? [`description: ${node.attrs.description}`] : []),
     `calls (${calls.length}): ${joinCapped(calls)}`,
     `wired to (${wiredTo.length}): ${joinCapped(wiredTo)}`,
+    `matrix: ${matrixLine(capability.byFunctionality.get(node.id), capability.roles)}`,
+    intendedLine(capability.intent.get(node.id)),
+    ...tipsBlock("tips", shown, LIST_CAP, orphanVerdicts(store, tips, node.id)),
     evidenceLine(evidence),
   ];
   return lines.join("\n");
@@ -138,7 +159,9 @@ export function createSurfaceQueryTool(surface: SurfaceService): Info {
     description:
       "Query the black-box surface graph of one target by ref: functionality `<page-url> :: <name>`, page url, endpoint `METHOD /path`, or a bare path (lists every method when ambiguous). " +
       "Every fact is observed-raw and carries provenance, evidence, and an out-of-scope flag. " +
-      "closegraph_surface_report lists what exists to query.",
+      "An endpoint shows who reached it as which role, and its tips — what is worth testing, each with the stored observations it rests on and the verdict posted for it; a functionality shows its role matrix, its intended roles, and its endpoints' tips beside its own. " +
+      "A tip is a nudge, never a finding: test it, then ingest the raw observations and post a verdict on the same ref. " +
+      "closegraph_surface_report lists what exists to query and the open leads.",
     input: {
       type: "object",
       properties: {
@@ -181,7 +204,12 @@ export function createSurfaceQueryTool(surface: SurfaceService): Info {
         if (node.kind === "Endpoint") return { content: renderEndpoint(store, node, note), metadata };
         if (node.kind === "Functionality") return { content: renderFunctionality(store, node, note), metadata };
         if (node.kind === "Page") return { content: renderPage(store, node, note), metadata };
-        return { content: noMatch(input.ref) + note }; // a kind this tool does not render
+        // a kind this tool does not render (Param, Cookie, Role — reachable by exact node id) DID
+        // match: say so and hand back the node — it is not "no match"
+        return {
+          content: `surface query: ${ref} matched a ${node.kind} node — not rendered here: ${node.qualifiedName}${note}`,
+          metadata,
+        };
       } catch (error) {
         return { content: `surface query: ${error instanceof Error ? error.message : String(error)}` };
       }

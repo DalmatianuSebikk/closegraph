@@ -1,8 +1,10 @@
 /**
  * closegraph_surface_report: overview of the black-box attack surface.
  * With a target: scope, freshness, kind counts (method-split endpoints),
- * auth-gated count, out-of-scope count, and the unmapped-endpoint to-do
- * list — every number derived from the store, zeros printed as zeros.
+ * auth-gated count, the roles, the open leads in tip order, the verdicts
+ * posted so far, the endpoints no role ever exercised, out-of-scope count,
+ * and the unmapped-endpoint to-do list — every number derived from the
+ * store, zeros printed as zeros.
  * Without: the target listing. Honesty rules match the code-graph report.
  * See docs/superpowers/specs/2026-11-18-closegraph-blackbox-surface-design.md.
  */
@@ -10,9 +12,16 @@ import type { Info } from "@opencode/plugin/promise/tool";
 import { readOnlyNote, type SurfaceService } from "../surface/surface-service.js";
 import type { SurfaceStore } from "../surface/store.js";
 import { normalizeTarget } from "../surface/normalize.js";
+import { capabilityOf, tipsOf } from "../surface/derived.js";
+import type { RoleInfo } from "../surface/capability.js";
+import { leadRef, markerColumn, neverExercised } from "../surface/render.js";
+import { leadsOf } from "../surface/tips.js";
+import type { VerdictOutcome, VerdictRecord } from "../surface/types.js";
 
 const TARGETS_CAP = 20;
 const UNMAPPED_CAP = 10;
+/** Open leads listed in one report. */
+const LEADS_CAP = 20;
 
 interface SurfaceCounts {
   pages: number;
@@ -47,11 +56,45 @@ function counts(store: SurfaceStore): SurfaceCounts {
   };
 }
 
+/** Every verdict stored on the target, by outcome. A verdict attaches to an Endpoint or a Functionality node alone (derive.ts). */
+function testedCounts(store: SurfaceStore): Record<VerdictOutcome, number> {
+  const counts: Record<VerdictOutcome, number> = { confirmed: 0, "not-exploitable": 0, inconclusive: 0 };
+  for (const kind of ["Endpoint", "Functionality"] as const) {
+    for (const node of store.nodesOf(kind)) {
+      const verdicts = node.attrs.verdicts;
+      if (!Array.isArray(verdicts)) continue;
+      for (const verdict of verdicts as VerdictRecord[]) counts[verdict.outcome]++;
+    }
+  }
+  return counts;
+}
+
+/** `admin (given, rank 3), viewer (agent-created)` — every role in matrix order; no role: `none recorded`. */
+function rolesSummary(roles: RoleInfo[]): string {
+  if (roles.length === 0) return "none recorded";
+  return roles.map((role) => `${role.name} (${[role.origin, ...(role.rank === undefined ? [] : [`rank ${role.rank}`])].join(", ")})`).join(", ");
+}
+
+/**
+ * `leads (N):` and one line per open lead in tip order — the confirmed, the
+ * role gaps, the rest — each `  <marker> <ref> — <technique> (<rule>)`. Every
+ * tip sits on exactly one node, so the tips of the store ARE the leads, each
+ * once. Capped at LEADS_CAP, the exact remainder disclosed.
+ */
+function leadsLines(store: SurfaceStore): string[] {
+  const leads = leadsOf([...tipsOf(store).values()].flat());
+  const lines = leads.slice(0, LEADS_CAP).map((tip) => `  ${markerColumn(tip)} ${leadRef(store, tip)} — ${tip.technique} (${tip.ruleId})`);
+  const hidden = leads.length - LEADS_CAP;
+  return [`leads (${leads.length}):`, ...lines, ...(hidden > 0 ? [`  … +${hidden} more`] : [])];
+}
+
 /** `note` is readOnlyNote(handle): empty unless the target's snapshot is read-only. */
 function renderTarget(store: SurfaceStore, note: string): { content: string; metadata: SurfaceCounts } {
   const c = counts(store);
   const meta = store.meta();
   const scope = store.scope();
+  const capability = capabilityOf(store);
+  const tested = testedCounts(store);
   const methodsPart =
     c.endpoints > 0
       ? ` (${Object.entries(c.methods)
@@ -69,6 +112,10 @@ function renderTarget(store: SurfaceStore, note: string): { content: string; met
     `last ingest: ${meta.lastIngest || "never"} — sources: ${meta.sources.length > 0 ? [...meta.sources].sort().join(", ") : "none"}`,
     `pages: ${c.pages} · functionalities: ${c.functionalities} · endpoints: ${c.endpoints}${methodsPart} · params: ${c.params} · cookies: ${c.cookies}`,
     `auth: ${c.auth} endpoint(s) require auth`,
+    `roles: ${rolesSummary(capability.roles)}`,
+    ...leadsLines(store),
+    `tested: ${tested.confirmed} confirmed · ${tested["not-exploitable"]} not exploitable · ${tested.inconclusive} inconclusive`,
+    `never exercised as any role: ${neverExercised(store, capability)} endpoints`,
     `out of scope: ${c.outOfScope} discovered (flagged, not merged)`,
     `unmapped endpoints (no functionality attached): ${c.unmappedEndpoints}`,
     ...unmappedRefs.slice(0, UNMAPPED_CAP),
@@ -82,7 +129,7 @@ export function createSurfaceReportTool(surface: SurfaceService): Info {
   return {
     name: "closegraph_surface_report",
     description:
-      "Overview of the black-box attack surface. With no target: every ingested target with counts. With a target: scope, freshness, pages/functionalities/endpoints (method-split)/params/cookies, auth-gated endpoints, out-of-scope discoveries, and the unmapped endpoints — unmapped means observed but attached to no functionality: unexplored surface worth visiting. " +
+      "Overview of the black-box attack surface. With no target: every ingested target with counts. With a target: scope, freshness, pages/functionalities/endpoints (method-split)/params/cookies, auth-gated endpoints, the roles, the open leads in priority order (`!!!` an open role gap or a confirmed tip, `!!` evidence-backed, `!` name-based — closegraph_surface_query shows a lead's tip and the observations it rests on), the verdicts posted so far, the endpoints no role ever exercised, out-of-scope discoveries, and the unmapped endpoints — unmapped means observed but attached to no functionality: unexplored surface worth visiting. " +
       "Call after closegraph_surface_ingest and before closegraph_surface_query.",
     input: {
       type: "object",
