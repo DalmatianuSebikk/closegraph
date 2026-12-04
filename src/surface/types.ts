@@ -200,7 +200,9 @@ export interface ResponseSeen {
  *  `request.contentType` is stored as its MIME alone (mimeOf — parameters never reach storage);
  *  `response` carries only `status` — every other response fact lives in `responseSeen`. */
 export interface StoredObservation extends Observation {
-  /** `${method}|${normalizedPath}|${sorted "${location}:${name}" params}|${status ?? ""}|${normalizedRole ?? ""}` */
+  /** `${method}|${normalizedPath}|${sorted "${location}:${name}" params}|${status ?? ""}|${normalizedRole ?? ""}|${scheme ?? ""}|${requestMime ?? ""}`
+   *  — computed from the stored fields at ingest and recomputed from them when a v1 snapshot is
+   *  restored (store.ts), so the same request always finds the observation it belongs to. */
   readonly signature: string;
   /** ALL sources that ever saw this signature (sorted, unique). */
   readonly sources: string[];

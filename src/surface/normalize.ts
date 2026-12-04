@@ -144,18 +144,31 @@ export function urlPathname(url: string): string {
   }
 }
 
+/** The scheme of a url as the observation signature keeps it: `https`, lowercased by the parser.
+ *  Empty for a relative or unparseable url — it has none. */
+function schemeOf(url: string): string {
+  try {
+    return new URL(url).protocol.slice(0, -1); // "https:" → "https"
+  } catch {
+    return "";
+  }
+}
+
 /** See StoredObservation.signature. Params render as sorted "location:name" joined with "|";
- *  the fifth component is the normalized role, empty for an untagged observation.
+ *  the fifth component is the normalized role, empty for an untagged observation; the sixth
+ *  is the scheme of `request.url` and the seventh the request MIME (parameters dropped), both
+ *  empty when absent. `obs` carries the STORED request — the url reduced to origin + path —
+ *  so a signature computed at ingest and one recomputed on restore agree.
  *  Throws on a blank role name (normalizeRoleName). */
 export function observationSignature(
   method: string,
   path: string,
-  obs: Pick<Observation, "params" | "response" | "as">,
+  obs: Pick<Observation, "request" | "params" | "response" | "as">,
 ): string {
   const params = (obs.params ?? []).map((p) => `${p.in}:${p.name}`).sort().join("|");
   const status = obs.response?.status ?? "";
   const role = obs.as ? normalizeRoleName(obs.as.role) : "";
-  return `${method}|${path}|${params}|${status}|${role}`;
+  return `${method}|${path}|${params}|${status}|${role}|${schemeOf(obs.request.url)}|${mimeOf(obs.request.contentType) ?? ""}`;
 }
 
 /** 401/403, or a 3xx whose redirect target is a login path — from the `location` response

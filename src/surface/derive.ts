@@ -169,8 +169,12 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     const url = stripToOriginPath(obs.request.url);
     const path = normalizeEndpointPath(urlPathname(obs.request.url));
     const requestMime = mimeOf(obs.request.contentType);
+    // the request as it is stored: the reduced url and the MIME alone. The signature is
+    // computed from it — `http://x/a` and `https://x/a`, or a JSON and an XML body on one
+    // route, are two observations, each its own evidence for a tip to cite
+    const request: StoredObservation["request"] = { method, url, ...(requestMime === undefined ? {} : { contentType: requestMime }) };
     const sanitized = obs.response === undefined ? undefined : sanitizeResponse(obs.response);
-    const signature = observationSignature(method, path, obs);
+    const signature = observationSignature(method, path, { ...obs, request });
     const existingStoredId = signatureIndex.get(signature);
     const storedId = existingStoredId ?? `batch:${batch}/${obs.id}`;
     signatureIndex.set(signature, storedId);
@@ -186,7 +190,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
       id: obs.id,
       source: obs.source,
       ...(obs.pageUrl === undefined ? {} : { pageUrl: stripToOriginPath(obs.pageUrl) }),
-      request: { method, url, ...(requestMime === undefined ? {} : { contentType: requestMime }) },
+      request,
       ...(obs.as === undefined ? {} : { as: { role: normalizeRoleName(obs.as.role) } }),
       ...(obs.params === undefined ? {} : { params: obs.params.map((p) => ({ name: p.name, in: p.in })) }),
       ...(obs.response === undefined ? {} : { response: { status: obs.response.status } }),

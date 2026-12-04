@@ -113,12 +113,12 @@ export function restoreSurfaceStore(snap: StoredSnapshot): SurfaceStore {
  * Snapshot v1 (before roles and response facts) read as v2. Every stored url
  * loses its query, fragment and credentials (stripToOriginPath): the request
  * url, the page url, Page attrs.url, Functionality attrs.pageRef. Each
- * signature is recomputed from the restored fields — the role component is
- * empty, v1 had no roles. A v1 observation reported no response facts, so its
- * responseSeen is "never reported". Identity never changes: ids, qualified
- * names and stored ids are kept as stored. Like derive.ts, the observation is
- * built from an explicit field list — nothing a v1 file carries beyond the
- * contract is carried over.
+ * signature is recomputed from the restored fields: the scheme is the reduced
+ * url's; the role and the request MIME are empty, v1 had neither. A v1
+ * observation reported no response facts, so its responseSeen is "never
+ * reported". Identity never changes: ids, qualified names and stored ids are
+ * kept as stored. Like derive.ts, the observation is built from an explicit
+ * field list — nothing a v1 file carries beyond the contract is carried over.
  */
 function convertSnapshotV1(snap: SurfaceSnapshotV1): SurfaceSnapshot {
   return {
@@ -136,17 +136,20 @@ function convertSnapshotV1(snap: SurfaceSnapshotV1): SurfaceSnapshot {
     observations: snap.observations.map((o): StoredObservation => {
       const { method } = o.request;
       const url = stripToOriginPath(o.request.url);
+      // recomputed from the RESTORED fields: the scheme of the reduced url; the role and the
+      // request MIME are empty — v1 had neither
+      const request: StoredObservation["request"] = { method, url };
       return {
         id: o.id,
         source: o.source,
         ...(o.pageUrl === undefined ? {} : { pageUrl: stripToOriginPath(o.pageUrl) }),
-        request: { method, url },
+        request,
         ...(o.params === undefined ? {} : { params: o.params.map((p) => ({ name: p.name, in: p.in })) }),
         ...(o.response === undefined ? {} : { response: { status: o.response.status } }),
         ...(o.cookies === undefined ? {} : { cookies: o.cookies.filter((cookie) => typeof cookie === "string") }),
         ...(o.note === undefined ? {} : { note: o.note }),
         responseSeen: emptyResponseSeen(),
-        signature: observationSignature(method, normalizeEndpointPath(urlPathname(url)), o),
+        signature: observationSignature(method, normalizeEndpointPath(urlPathname(url)), { ...o, request }),
         sources: o.sources,
         count: o.count,
         firstSeen: o.firstSeen,
