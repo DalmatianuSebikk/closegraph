@@ -24,7 +24,18 @@ change it, and where the risky spots are — without hallucinated answers.
 | `closegraph_blast_radius` (tool) | *What breaks if I change this?* — transitive callers, bounded output |
 | `closegraph_subgraph` (tool) | Ego graph around 1–5 seeds, hard line cap so hubs can't flood context |
 | `closegraph_report` (tool) | One-call overview: counts, resolution rate, top fan-in hubs, entry points |
-| `closegraph_surface_*` (tools) | **Black-box attack surface**: ingest RAW observations (puppeteer/burp) → pages, functionalities, endpoints, params, cookies, auth evidence — query + report over them, scope-aware |
+| `closegraph_surface_*` (tools) + `/surface` (TUI) | **Black-box attack surface**: ingest RAW observations (puppeteer/burp) → pages, functionalities, endpoints, params, cookies, auth evidence, **roles** — query + report, **tips** (leads to verify, never confirmed bugs), **TUI map** (`/surface <target>`), scope-aware |
+
+`/surface app.example.com` — or "Open CodeGraph Surface" in the command palette —
+maps one observed target: `1` outline (pages › functionalities › endpoints), `2`
+leads (role gaps and tips, confirmed and gaps first), `3` matrix (functionality ×
+role: `ok` · `denied` · `~` partial · `?` never exercised as that role), and an
+inspector (`i`, not on the matrix) with each node's tips and verdicts. `t` hands
+the selected tip to your agent as a prompt — the plugin sends nothing itself.
+`?` lists the keys and the markers. On a wide window an open page draws as cards:
+functionality cards beside their endpoint cards, calls arrows between. That
+layout starts at 80 columns; the endpoint cards need 119 with the inspector open;
+below that they are dropped, and the screen says how many.
 
 Everything the graph says is **deterministic** — parsed with ts-morph's type
 checker, not guessed by a model. Stale graph? It tells you.
@@ -65,14 +76,16 @@ bun run src/cli.ts <repo> hook uninstall
 ## Numbers
 
 - **81.2%** of intra-project call sites resolved on a real repo (excalidraw) — measured, not vibes
-- **766** tests green · five languages indexed — TypeScript unchanged, plus Python/PHP/bash/Go packs (Go: per-pack resolver hook, 77.9% call resolution measured on testify) · snapshot reuse + staleness detection · single-flight indexing
+- **1042** tests green · five languages indexed — TypeScript unchanged, plus Python/PHP/bash/Go packs (Go: per-pack resolver hook, 77.9% call resolution measured on testify) · snapshot reuse + staleness detection · single-flight indexing
 
 ## Risk colors (v1 — structural, honest)
 
 `!!!` high · `!` medium · unmarked low. Based on **entry-point reach** and
 fan-in — explainable in one line, no ML. Real vulnerability *rules* (dangerous
-sinks, `eval`, SQL concat, missing await…) are **Plan 6** — the schema already
-has Finding nodes waiting.
+sinks, `eval`, SQL concat, missing await…) are **Plan 6** — not started; it will
+derive findings per graph handle and persist nothing. For web targets the
+surface tools already give evidence-backed **tips** (leads to verify, never
+confirmed bugs).
 
 ## Status
 
@@ -84,7 +97,7 @@ has Finding nodes waiting.
 - ✅ Wave 2 — Go pack (per-pack resolver hook: package scope, go.mod module map, external classification); C++/Rust next
 - ✅ CodeGraph IDE screen — pixel-accurate graph IDE (cards, edges, inspector, honesty rules) + agent round: explain, chat sidebar, operations menu
 - ✅ File-first IDE entry — bare `/closegraph` opens the file list: files by risk → wired symbol cards → focus view
-- ✅ Black-box surface (Round A) — observation ingest + surface query/report tools; Round B TUI view next
+- ✅ Black-box surface — Round A tools + Round B TUI (`/surface <target>`), roles, access claims, tips, verdicts
 - 🔜 Plan 6 — deterministic rules layer (Finding nodes + reachability)
 
 MIT. Bun + pure-JS deps only (ts-morph, OpenTUI, solid-js).

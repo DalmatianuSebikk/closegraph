@@ -47,7 +47,8 @@ observations — no fetching by the plugin, the agent collects. Four steps:
 1. **Collect** — puppeteer: open the scope URLs, click through the target's
    functionalities (login, add-to-cart, settings…), note every XHR/fetch it
    fires. Or burp: `get_proxy_http_history` / `get_proxy_websocket_history` /
-   `get_organizer_items`. Record method, full url, params (with location),
+   `get_organizer_items`. Record method, url (origin + path — closegraph drops
+   query strings and fragments when it stores them), params (with location),
    response status, Set-Cookie names, and the page url you were on for
    document-driven requests.
 2. **Ingest** — `closegraph_surface_ingest` with the RAW observations, each
@@ -67,6 +68,66 @@ observations — no fetching by the plugin, the agent collects. Four steps:
 Observations are the ground truth: record what you saw, not what you assume.
 Ids are stable across sessions (stored, deduped by signature) — later claims
 may cite earlier evidence.
+
+## Surface rules (roles, tips, testing)
+
+The surface tools map what a site does and who can do it; they never send a
+request. From what was ingested they derive **tips** — leads to verify, never
+confirmed bugs, and none for an out-of-scope node. A **role gap** is a role
+that reached an endpoint although the functionality is not intended for it.
+Markers: `!!!` an open role gap or a confirmed verdict · `!!` evidence-backed ·
+`!` name-only. Rules for the agent that feeds them:
+
+- **Tag every observation with `as: { role }`** — `anonymous` for traffic with
+  no credentials. One tag per role, never per account (`editor`, not
+  `editor-bob`). A role no declaration names is created as agent-created; at
+  most 20 roles per target, and a 21st rejects the whole call before anything
+  is stored.
+- **Urls are stored as origin + path.** Query strings and fragments are dropped
+  when an observation's url, a page url or a `location` value is stored; send
+  params in `params`, never in the url. A scope rule containing `?` or `#` is
+  rejected.
+- **Response headers: names and allowed values only.** Send every header name
+  in `response.headerNames`. `response.headers` carries values for a fixed
+  allowlist of 27 names — anything else rejects the whole call, as does
+  `headers` without `headerNames`: `content-type`, `location`, `server`,
+  `x-powered-by`, `x-aspnet-version`, `x-aspnetmvc-version`, `via`,
+  `access-control-allow-origin`, `access-control-allow-credentials`,
+  `access-control-allow-methods`, `access-control-allow-headers`,
+  `access-control-max-age`, `cache-control`, `expires`, `pragma`,
+  `strict-transport-security`, `content-security-policy`,
+  `content-security-policy-report-only`, `x-frame-options`,
+  `x-content-type-options`, `x-xss-protection`, `referrer-policy`,
+  `permissions-policy`, `cross-origin-opener-policy`,
+  `cross-origin-resource-policy`, `cross-origin-embedder-policy`,
+  `x-permitted-cross-domain-policies`. Never send a cookie value, a token, or
+  the value of any other header.
+- **The ingest schema is strict**: an undocumented observation field is
+  rejected, not ignored — send what the tool's schema names, nothing else.
+- **Declare the roles the analyst gave** in `roles` (`origin: "given"`, with
+  `rank` for a privilege order). Create accounts only where the site has
+  public sign-up, say what you created, never pay, and never invent a rank — a
+  `rank` on any other role rejects the whole call. The ingest summary lists
+  new roles by origin (`agent-created:` / `given:`).
+- **Replay read-only requests freely** (GET/HEAD/OPTIONS) under every role;
+  list state-changing ones and wait for a go-ahead.
+- **Access claims are guesses unless relayed**: an access claim
+  (`claims.access`) says which roles a functionality is intended for — post
+  `provenance: "declared"` only for what the analyst said. An agent's guess
+  never overwrites a declaration.
+- **A tip is tested only when the analyst picks it.** The prompt tells you the
+  rules: stay in scope (with no scope rules recorded, confirm the scope with
+  the analyst first), read-only unless told otherwise, stop and ask before
+  anything state-changing, never touch an out-of-scope node, SSRF and race
+  techniques need an explicit go-ahead, nothing destructive.
+- **After a test, close the loop**: ingest the raw observations (tagged with
+  `as`) and post a verdict (`claims.verdicts`) — `confirmed`,
+  `not-exploitable` or `inconclusive`. It goes on the lead's **subject**, the
+  ref the prompt names as `Subject:` — the one printed on the tip line
+  (`METHOD /path` for an endpoint, `<page-url> :: <name>` for a
+  functionality; a rolled-up line names it with `[on <ref>]`). Its `evidence`
+  cites the observation ids of the same call or the stored ids of earlier
+  ingests (`batch:<n>/<id>`).
 
 ## CLI: export a committable graph.json + post-commit freshness
 
