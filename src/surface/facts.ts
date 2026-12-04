@@ -70,6 +70,11 @@ function recordOf(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/** The same record with its keys in sorted order: a stored record never depends on the order its entries were inserted in. */
+function sortedRecord<T>(record: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
+}
+
 function stringList(value: unknown): string[] {
   return Array.isArray(value) ? (value as string[]) : [];
 }
@@ -184,15 +189,15 @@ function mergeHeaderValues(
   for (const [name, values] of [...Object.entries(a), ...Object.entries(b)]) {
     merged.set(name, [...new Set([...(merged.get(name) ?? []), ...values])].slice(0, HEADER_VALUES_CAP));
   }
-  return Object.fromEntries([...merged].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)));
+  return sortedRecord(Object.fromEntries(merged));
 }
 
-/** By cookie name; where both lists carry a name, the later list's facts win. */
+/** By cookie name, sorted — the merged list does not depend on which observation came first. Where both lists carry a name, the later list's facts win. */
 function mergeSetCookies(a: readonly SetCookieFacts[], b: readonly SetCookieFacts[]): SetCookieFacts[] {
   const byName = new Map<string, SetCookieFacts>();
   for (const cookie of a) byName.set(cookie.name, cookie);
   for (const cookie of b) byName.set(cookie.name, cookie);
-  return [...byName.values()];
+  return [...byName.values()].sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
 }
 
 /** Facts of a merged observation: the union of everything seen, counting every
@@ -268,14 +273,15 @@ export function endpointFactsAttrs(
     setCookieFlags[cookie.name] = flags;
   }
   const serverError = resp !== undefined && resp.status >= 500 && resp.status < 600;
+  // the two records are rebuilt in sorted key order: an older node's insertion order is not carried forward
   return {
     contentTypeSeen: seen.contentTypes,
     requestContentTypeSeen: requestMime !== undefined ? [requestMime] : [],
     headerNamesSeen: seen.headerNames,
     headerReportingCount: facts.headerReportingCount + seen.headerReportingCount,
-    headerPresence,
+    headerPresence: sortedRecord(headerPresence),
     headerValuesSeen: mergeHeaderValues(facts.headerValues, seen.headerValues),
-    setCookieFlags,
+    setCookieFlags: sortedRecord(setCookieFlags),
     reflectedBody: seen.reflectedBody,
     reflectedLocation: seen.reflectedLocation,
     serverErrorCount: facts.serverErrorCount + (serverError ? 1 : 0),
