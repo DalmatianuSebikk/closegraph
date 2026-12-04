@@ -65,7 +65,7 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
   return {
     name: "closegraph_surface_ingest",
     description:
-      "Ingest RAW black-box observations for one target — exactly as observed (method, url, params, response status, cookies), never summarized or invented; source tells where each was seen (puppeteer, burp-proxy, openapi, manual). " +
+      "Ingest RAW black-box observations for one target — exactly as observed (method, url, params, response status, cookies), never summarized or invented; source tells where each was seen (puppeteer, burp-proxy, burp-request, openapi, manual). " +
       "Claims name functionalities and MUST cite observation ids of this call or stored ids (batch:<n>/<id>) from earlier ingests. " +
       "Tag each observation with as: { role } — the role the request was sent as (unauthenticated traffic is \"anonymous\"); a role no declaration names is created as agent-created and the summary says so. roles states the analyst's roles (rank is the analyst's alone). " +
       "claims.access states which roles a functionality is intended for; claims.verdicts records an analyst verdict on a lead (latest per rule wins). " +
@@ -81,8 +81,11 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
           minItems: 1,
           maxItems: OBSERVATIONS_CAP,
           description: "raw observations, ids unique within this call",
-          // strict: the contract is the secrets boundary — a value on a param, a
-          // cookie value or a non-contract field is rejected here, never stored
+          // strict: the contract is the secrets boundary. Whether the host enforces
+          // `additionalProperties: false` is the host's call — closegraph never relies
+          // on it. It stores only the fields listed here: a value on a param, a cookie
+          // value or a non-contract field is DROPPED at ingest (derive.ts builds the
+          // stored observation from an explicit field list), never stored
           items: {
             type: "object",
             properties: {
