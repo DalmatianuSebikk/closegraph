@@ -31,7 +31,7 @@ import { ideLayout, toSegments, type IdeCard, type IdeColumn, type IdeSegment } 
 import type { EntryFileViewState, EntryRow, FileListState } from "../src/view/ide-entry-model.js"
 import { reconcileWires } from "../src/view/ide-entry-model.js"
 import { cardsForPage, surfaceLayout } from "../src/view/surface-layout.js"
-import { createSurfaceModel, markerColor, SURFACE_KEYMAP, type SurfaceAction, type SurfaceState } from "../src/view/surface-model.js"
+import { createSurfaceModel, markerColor, SURFACE_KEYMAP, type SurfaceAction, type SurfaceRow, type SurfaceState } from "../src/view/surface-model.js"
 import { parseEndpointRef } from "../src/surface/types.js"
 import type {
   FilesPayload,
@@ -2181,29 +2181,104 @@ const OP_REPEATER: SurfaceOpItem = { id: "repeater", key: "r", label: "open in R
 const OP_EXPLAIN: SurfaceOpItem = { id: "explain", key: "e", label: "explain this node" }
 const OP_CUSTOM: SurfaceOpItem = { id: "custom", key: "c", label: "ask the agent something else about this node" }
 
-/** How the model says what its prompts are about: the first line of every explain prompt it builds (`buildSurfaceExplainPrompt`). */
-const FOCUS_LINE_PREFIX = "[surface focus: "
+/**
+ * The ops menu over the state's own node — the one the model's prompts are about, by the
+ * model's rule: the inspector's (`inspectorRef`) while that panel has the keys, the selected
+ * row's otherwise. `undefined` when there is no such node (the picker, a row that is no node):
+ * nothing to act on. `focusLine` names it as every surface prompt does (`[surface focus:
+ * <target> — <ref>]`, the IDE prompt style): it titles the menu and prefixes a custom ask.
+ * Repeater is offered for an endpoint only — its prompt is an endpoint's request, and a page or
+ * a functionality has none.
+ */
+export function surfaceOps(s: SurfaceState): { ref: string; focusLine: string; items: SurfaceOpItem[] } | undefined {
+  const ref = s.panel === "inspector" ? s.inspectorRef : s.rows[s.selected - s.windowOffset]?.ref
+  if (ref === undefined || s.target === undefined) return undefined
+  return { ref, focusLine: `[surface focus: ${s.target} — ${ref}]`, items: parseEndpointRef(ref) === undefined ? [OP_EXPLAIN, OP_CUSTOM] : [OP_REPEATER, OP_EXPLAIN, OP_CUSTOM] }
+}
 
 /**
- * The ops menu, read off the model's own answer. `explainPrompt` is `model.opsPrompt("explain")`:
- * `undefined` when there is no node to act on (the picker, a row that is no node). Otherwise
- * its first line names the node every op is about (`[surface focus: <target> — <ref>]`) — it
- * titles the menu and prefixes a custom ask, as the IDE's `[graph focus: …]` prefixes a chat.
- * Which node that is, is the model's to say: the inspector's while it has the keys (a palette
- * pick under a closed page, a clicked tip line), else the selected row's.
- *
- * Repeater is offered for an endpoint only: its prompt is an endpoint's request, and a page or
- * a functionality has none. The ref is read back off the focus line for `parseEndpointRef` —
- * the target is a host and never holds the ` — ` separator, so the first one is the model's.
- * A line that is not the focus line offers only the two ops that fit any node.
+ * Code point ranges that take two terminal columns — East Asian Wide and Fullwidth: Hangul,
+ * kana, the CJK ideographs and their extensions, the fullwidth forms, the emoji. Everything else
+ * a surface row draws is one column, the ambiguous-width ones included (`—` `·` `›`): one cell
+ * each under each of the renderer's width methods. The renderer's own `stringWidth` is not
+ * exported from `@opentui/core`, so this is the route's measure of what it draws.
  */
-export function surfaceOps(explainPrompt: string | undefined): { focusLine: string; items: SurfaceOpItem[] } | undefined {
-  if (explainPrompt === undefined) return undefined
-  const focusLine = explainPrompt.split("\n")[0] ?? ""
-  const body = focusLine.startsWith(FOCUS_LINE_PREFIX) && focusLine.endsWith("]") ? focusLine.slice(FOCUS_LINE_PREFIX.length, -1) : ""
-  const separator = body.indexOf(" — ")
-  const ref = separator < 0 ? "" : body.slice(separator + " — ".length)
-  return { focusLine, items: parseEndpointRef(ref) === undefined ? [OP_EXPLAIN, OP_CUSTOM] : [OP_REPEATER, OP_EXPLAIN, OP_CUSTOM] }
+const WIDE_COLUMNS: readonly (readonly [number, number])[] = [
+  [0x1100, 0x115f], [0x2e80, 0x303e], [0x3041, 0x33ff], [0x3400, 0x4dbf], [0x4e00, 0x9fff], [0xa000, 0xa4cf],
+  [0xa960, 0xa97f], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe10, 0xfe19], [0xfe30, 0xfe6f],
+  [0xff00, 0xff60], [0xffe0, 0xffe6], [0x1f300, 0x1f64f], [0x1f900, 0x1f9ff], [0x20000, 0x3fffd],
+]
+/** Combining marks: drawn on the cell before them, so no column of their own. */
+const ZERO_COLUMNS: readonly (readonly [number, number])[] = [[0x0300, 0x036f], [0x1ab0, 0x1aff], [0x1dc0, 0x1dff], [0x20d0, 0x20f0], [0xfe00, 0xfe0f], [0xfe20, 0xfe2f]]
+
+const within = (ranges: readonly (readonly [number, number])[], point: number): boolean => ranges.some(([lo, hi]) => point >= lo && point <= hi)
+
+/** The terminal columns one character takes. */
+function columnsOf(char: string): number {
+  const point = char.codePointAt(0)!
+  return within(WIDE_COLUMNS, point) ? 2 : within(ZERO_COLUMNS, point) ? 0 : 1
+}
+
+/** The columns a string takes in the terminal, by code point. */
+function columnWidthOf(text: string): number {
+  let width = 0
+  for (const char of text) width += columnsOf(char)
+  return width
+}
+
+/**
+ * `text` cut to `width` terminal columns — a wide character that would straddle the edge is
+ * left out. The rows are clipped here and not by a sized text node: sized, a node wraps by
+ * words and hides what does not fit of a word. Clipped by the same count that measures them,
+ * what a row keeps beyond the cut is exactly `surfaceHiddenColumns`.
+ */
+export function clipColumns(text: string, width: number): string {
+  let clipped = ""
+  let used = 0
+  for (const char of text) {
+    const columns = columnsOf(char)
+    if (used + columns > width) break
+    clipped += char
+    used += columns
+  }
+  return clipped
+}
+
+/** A list row's text cell: two columns of indent per depth, the expand glyph, the cursor, a space, then the row's text. The rows are drawn from it and measured by it. */
+function surfaceRowText(row: SurfaceRow, selected: boolean): string {
+  return `${"  ".repeat(row.depth)}${row.expandable === true ? (row.expanded === true ? "▾ " : "▸ ") : "  "}${selected ? "›" : " "} ${row.text}`
+}
+
+/**
+ * How many terminal columns the widest row on screen keeps beyond a list `width` columns wide
+ * — the marker column's four included. The route clips every row to that width, so it is
+ * exactly what is not drawn. Zero when every row fits, and under the card canvas, whose rows
+ * are the composer's and fit the column: the route then says nothing.
+ */
+export function surfaceHiddenColumns(s: SurfaceState, width: number): number {
+  if (s.layout === "cards") return 0
+  let widest = 0
+  s.rows.forEach((row, i) => {
+    widest = Math.max(widest, 4 + columnWidthOf(surfaceRowText(row, s.windowOffset + i === s.selected)))
+  })
+  return Math.max(0, widest - width)
+}
+
+const PICKER_HINT = "↑/↓ or j/k move · enter open target · r refresh · ? help · q quit"
+const TARGET_HINT = "t test tip · o ops · i inspector · p palette · 1/2/3 screens · ? help · esc back"
+
+/**
+ * The two lines under the list: the model's own notice (a miss, or why a read-only target shows
+ * nothing) and the key hint. A row cut by the list's edge is always said, with the exact count:
+ * the count takes the free notice line — or, while the model has a notice of its own, the hint's
+ * (the hint is in `?` help).
+ */
+export function surfaceFooter(s: SurfaceState, hiddenColumns: number): { notice: string; hint: string } {
+  const cut = hiddenColumns > 0 ? `… +${hiddenColumns} columns not shown — widen the window` : undefined
+  return {
+    notice: s.notice ?? cut ?? " ",
+    hint: cut !== undefined && s.notice !== undefined ? cut : s.target === undefined ? PICKER_HINT : TARGET_HINT,
+  }
 }
 
 /**
@@ -2234,6 +2309,12 @@ export function surfaceCanvasAnchor(canvas: { rows: IdeSegment[][]; height: numb
  *   dispatched without one. A pick lands on the outline row with that ref, or, for a ref the
  *   outline does not list (an endpoint under a closed page), opens the node in the inspector.
  * - `notice` is a footer line, never a toast: on a read-only target it stays as long as the screen.
+ * - The inspector is not drawn on the matrix screen: its role columns need the whole width
+ *   (the model never windows a row). There `tab` has nothing to cycle to and `enter` cannot
+ *   open into it — enter lands on the row's outline node instead — and `i` keeps toggling the
+ *   inspector the other screens show. Every row is clipped to the list's column, and a row
+ *   wider than it is always said: the footer counts the columns kept beyond it
+ *   (`surfaceHiddenColumns`, `surfaceFooter`).
  */
 export function SurfaceRoute(props: { target?: string }) {
   const context = usePlugin()
@@ -2305,6 +2386,21 @@ export function SurfaceRoute(props: { target?: string }) {
   }
 
   /**
+   * enter. Where the inspector is shown the model opens the row into it. The matrix shows none
+   * (the route keeps the whole width for its columns), so the row's node opens the way a palette
+   * pick does: its outline row, the inspector following it there.
+   */
+  function openSelected(): void {
+    const s = model().state()
+    if (s.screen !== "matrix") {
+      act("open")
+      return
+    }
+    const ref = s.rows[s.selected - s.windowOffset]?.ref
+    if (ref !== undefined) focusOrOpen(ref)
+  }
+
+  /**
    * A custom ask: the analyst's question under the focus line every surface prompt opens with
    * (the IDE's `[graph focus: …]` prefix), injected like any other. The host's dialog takes the
    * text — this route has no ask bar — and owns the keys until it closes.
@@ -2324,7 +2420,7 @@ export function SurfaceRoute(props: { target?: string }) {
 
   /** A pick in the ops menu: every pick closes the overlay first; the prompt — when there is one — is injected as it stands. */
   function pickOp(id: SurfaceOp): void {
-    const focusLine = surfaceOps(model().opsPrompt("explain"))?.focusLine
+    const focusLine = surfaceOps(model().state())?.focusLine
     if (model().state().opsOpen === true) act("ops") // the model's toggle: a second `ops` closes the menu
     if (focusLine === undefined) return
     if (id === "custom") {
@@ -2402,7 +2498,7 @@ export function SurfaceRoute(props: { target?: string }) {
         return
       }
       const typed = printable(key)
-      const item = typed === undefined ? undefined : surfaceOps(model().opsPrompt("explain"))?.items.find((candidate) => candidate.key === typed)
+      const item = typed === undefined ? undefined : surfaceOps(model().state())?.items.find((candidate) => candidate.key === typed)
       if (item !== undefined) pickOp(item.id)
       return
     }
@@ -2417,7 +2513,14 @@ export function SurfaceRoute(props: { target?: string }) {
         break
       case "ops":
         // over a node only: with nothing to act on the menu would be an empty overlay
-        if (surfaceOps(model().opsPrompt("explain")) !== undefined) act("ops")
+        if (surfaceOps(model().state()) !== undefined) act("ops")
+        break
+      case "open":
+        openSelected()
+        break
+      case "cyclePanel":
+        // the matrix draws no inspector: the keys would go somewhere invisible
+        if (model().state().screen !== "matrix") act("cyclePanel")
         break
       case "testTip": {
         act(action)
@@ -2583,12 +2686,14 @@ export function SurfaceRoute(props: { target?: string }) {
   }
 
   /**
-   * The list: the screen's rows — or, when the model lays the open page out as cards (a wide
-   * terminal, the cursor inside an open page), that canvas, windowed to the body around the
-   * selected card. The canvas gets the column's own width: below both card columns the composer
-   * drops the endpoint cards and counts them, and the count is said in the column's last row.
+   * The list, `width` columns wide: the screen's rows, or — when the model lays the open page
+   * out as cards (a wide terminal, the cursor inside an open page) — that canvas, windowed to
+   * the body around the selected card. Both are clipped to the column here: a row's text is cut
+   * to the column less its marker column, so what a row keeps beyond it is exactly what
+   * `surfaceHiddenColumns` counts. Below both card columns the composer drops the endpoint
+   * cards and counts them, and the count is said in the column's last row.
    */
-  const ListColumn = (listProps: { s: SurfaceState; canvasWidth: number }) => {
+  const ListColumn = (listProps: { s: SurfaceState; width: number }) => {
     const s = listProps.s
     if (s.layout !== "cards" || s.cards === undefined) {
       return (
@@ -2602,7 +2707,7 @@ export function SurfaceRoute(props: { target?: string }) {
                   {(row.marker ?? "").padEnd(4) /* the family's 4-wide marker column, as the cards' titles: `!!! x` · `!   x` */}
                 </text>
                 <text height={1} flexShrink={0} fg={fg}>
-                  {`${"  ".repeat(row.depth)}${row.expandable === true ? (row.expanded === true ? "▾ " : "▸ ") : "  "}${selected ? "›" : " "} ${row.text}`}
+                  {clipColumns(surfaceRowText(row, selected), Math.max(1, listProps.width - 4))}
                 </text>
               </box>
             )
@@ -2611,7 +2716,7 @@ export function SurfaceRoute(props: { target?: string }) {
       )
     }
     const { cards, wires } = cardsForPage(s.cards.page)
-    const canvas = surfaceLayout({ cards, wires, width: listProps.canvasWidth, ...(s.cards.selectedRef !== undefined ? { selectedRef: s.cards.selectedRef } : {}) })
+    const canvas = surfaceLayout({ cards, wires, width: listProps.width, ...(s.cards.selectedRef !== undefined ? { selectedRef: s.cards.selectedRef } : {}) })
     const body = Math.max(1, dims().height - SURFACE_CHROME_ROWS - (canvas.undrawn > 0 ? 1 : 0))
     const anchor = surfaceCanvasAnchor(canvas, s.cards.selectedRef, body)
     return (
@@ -2630,9 +2735,6 @@ export function SurfaceRoute(props: { target?: string }) {
     )
   }
 
-  const pickerHint = "↑/↓ or j/k move · enter open target · r refresh · ? help · q quit"
-  const targetHint = "t test tip · o ops · i inspector · p palette · 1/2/3 screens · ? help · esc back"
-
   // Signals are read INSIDE the JSX expression so every branch re-renders (D2/D3), and the view
   // choice is ONE opaque IIFE — the transform decomposes bare nested ternaries.
   return (
@@ -2642,11 +2744,14 @@ export function SurfaceRoute(props: { target?: string }) {
         const s = state()
         if (s.help !== undefined) return <HelpOverlay help={s.help} />
         if (s.opsOpen === true) {
-          const menu = surfaceOps(model().opsPrompt("explain"))
+          const menu = surfaceOps(model().state())
           if (menu !== undefined) return <OpsOverlay focusLine={menu.focusLine} items={menu.items} />
         }
-        // the card canvas fits the list's column: the inspector's width is not the canvas's to use
-        const canvasWidth = dims().width - 2 - (s.inspector !== undefined ? INSPECTOR_W : 0)
+        // the matrix keeps the whole width for its role columns; on the other screens the
+        // inspector takes its panel beside the list, which gets what is left — the canvas too
+        const inspectorView = s.screen !== "matrix" ? s.inspector : undefined
+        const listWidth = dims().width - 2 - (inspectorView !== undefined ? INSPECTOR_W : 0)
+        const footer = surfaceFooter(s, surfaceHiddenColumns(s, listWidth))
         return (
           <>
             <text width="100%" height={1} flexShrink={0} fg="cyan">
@@ -2664,16 +2769,16 @@ export function SurfaceRoute(props: { target?: string }) {
               </box>
             ) : (
               <box flexDirection="row" flexGrow={1}>
-                <ListColumn s={s} canvasWidth={canvasWidth} />
-                {s.inspector !== undefined ? <InspectorPanel inspector={s.inspector} hasKeys={s.panel === "inspector"} /> : []}
+                <ListColumn s={s} width={listWidth} />
+                {inspectorView !== undefined ? <InspectorPanel inspector={inspectorView} hasKeys={s.panel === "inspector"} /> : []}
               </box>
             )}
             {/* the notice line keeps its row while empty: it is one of the model's four chrome rows */}
             <text width="100%" height={1} flexShrink={0} fg={IDE_THEME.textMuted}>
-              {s.notice ?? " "}
+              {footer.notice}
             </text>
             <text width="100%" height={1} flexShrink={0} fg="gray">
-              {s.target === undefined ? pickerHint : targetHint}
+              {footer.hint}
             </text>
           </>
         )

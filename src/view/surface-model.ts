@@ -121,6 +121,13 @@ export interface SurfaceState {
   panelIndex: 0 | 1;
   /** All the inspector's lines; the route shows `lines.slice(scroll, scroll + height)`. */
   inspector?: { title: string; lines: { text: string; ref?: string; dim?: boolean }[]; scroll: number; height: number };
+  /**
+   * The ref of the node whose detail the inspector shows — present exactly when `inspector`
+   * is, from its `loading…` line on through an error line. It is what the agent prompts are
+   * about while the inspector has the keys (`panel === "inspector"`); otherwise the selected
+   * row is.
+   */
+  inspectorRef?: string;
   help?: { title: string; lines: string[] };
   opsOpen?: boolean;
   /** `cards` while the outline shows an open page wide enough for its cards. */
@@ -978,6 +985,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     const offset = windowStart(rows.length, cursor[screen], max);
     const cards = cardsState();
     const view = inspectorState();
+    const shown = inspectorShown ? inspector : undefined; // the inspector's content while it is on screen: what `view` draws
     const footer = noticeText();
     return {
       screen,
@@ -990,7 +998,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       total: rows.length,
       panel,
       panelIndex: panel === "inspector" ? 1 : 0,
-      ...(view !== undefined ? { inspector: view } : {}),
+      ...(view !== undefined && shown !== undefined ? { inspector: view, inspectorRef: shown.ref } : {}),
       ...(helpOpen ? { help: { title: HELP.title, lines: [...HELP.lines] } } : {}),
       ...(opsOpen ? { opsOpen: true } : {}),
       layout: cards !== undefined ? "cards" : "outline",
