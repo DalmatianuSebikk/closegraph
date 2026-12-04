@@ -226,6 +226,18 @@ export function neverExercised(store: SurfaceStore, cap: Capability): number {
   return store.nodesOf("Endpoint").filter((endpoint) => !cap.byEndpoint.has(endpoint.id)).length;
 }
 
+/** Said of a scope rule nothing can match: urls are stored as origin + path, so a rule carrying a query string or a fragment matches none of them. Only a v1 snapshot can hold one — ingest rejects such a rule (derive.ts). */
+const UNMATCHABLE_SCOPE_RULE = " (contains a query string or fragment — nothing matches it; replace it)";
+
+/**
+ * A scope rule as a scope line prints it: verbatim — annotated, never stripped or rewritten,
+ * when nothing can match it. Replacing a rule is the analyst's call; a line only says that
+ * this one is dead.
+ */
+export function scopeRuleLine(rule: string): string {
+  return rule.includes("?") || rule.includes("#") ? `${rule}${UNMATCHABLE_SCOPE_RULE}` : rule;
+}
+
 /**
  * The ref a lead is followed with: `METHOD /path` for a tip on an endpoint,
  * `<pageRef> :: <name>` for one on a functionality — the query tool resolves

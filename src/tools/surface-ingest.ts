@@ -9,6 +9,7 @@ import type { Info } from "@opencode/plugin/promise/tool";
 import { NEWER_SNAPSHOT_MESSAGE, type SurfaceService } from "../surface/surface-service.js";
 import { deriveIngest, ROLES_CAP, validateIngest, type IngestResult } from "../surface/derive.js";
 import { normalizeTarget } from "../surface/normalize.js";
+import { scopeRuleLine } from "../surface/render.js";
 import type { IngestInput, SurfaceNodeKind } from "../surface/types.js";
 
 /** Hard input caps (Review Focus 5: an agent pasting a proxy log must be
@@ -28,8 +29,10 @@ function overCap(kind: string, count: number, cap: number): string {
 
 function renderSummary(result: IngestResult): string {
   const lines: string[] = [`closegraph surface ingest — target: ${result.target}`];
-  if (result.scopeChanged) lines.push(`scope set (replaced): ${result.scope.join(", ")}`);
-  lines.push(`scope: ${result.scope.length > 0 ? result.scope.join(", ") : "(unset — everything recorded is in scope)"}`);
+  // the scope lines print the stored rules through scopeRuleLine: a rule nothing can match
+  // (only a v1 snapshot holds one) is flagged, never rewritten
+  if (result.scopeChanged) lines.push(`scope set (replaced): ${result.scope.map(scopeRuleLine).join(", ")}`);
+  lines.push(`scope: ${result.scope.length > 0 ? result.scope.map(scopeRuleLine).join(", ") : "(unset — everything recorded is in scope)"}`);
 
   const createdKinds = KIND_ORDER.filter((k) => (result.created[`${k[0].toUpperCase()}${k.slice(1)}` as SurfaceNodeKind] ?? 0) > 0);
   const created = createdKinds.map((k) => `${k} ${result.created[`${k[0].toUpperCase()}${k.slice(1)}` as SurfaceNodeKind]}`).join(", ");

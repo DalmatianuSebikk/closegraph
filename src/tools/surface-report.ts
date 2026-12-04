@@ -14,7 +14,7 @@ import type { SurfaceStore } from "../surface/store.js";
 import { normalizeTarget } from "../surface/normalize.js";
 import { capabilityOf, tipsOf } from "../surface/derived.js";
 import type { RoleInfo } from "../surface/capability.js";
-import { leadRef, markerColumn, neverExercised } from "../surface/render.js";
+import { leadRef, markerColumn, neverExercised, scopeRuleLine } from "../surface/render.js";
 import { leadsOf } from "../surface/tips.js";
 import type { VerdictOutcome, VerdictRecord } from "../surface/types.js";
 
@@ -109,7 +109,7 @@ function renderTarget(store: SurfaceStore, note: string): { content: string; met
     .map((e) => `  - ${e.name}`);
   const lines = [
     `closegraph surface report — target: ${store.target}${note}`,
-    `scope: ${scope.length > 0 ? scope.join(", ") : "(unset — everything recorded is in scope)"}`,
+    `scope: ${scope.length > 0 ? scope.map(scopeRuleLine).join(", ") : "(unset — everything recorded is in scope)"}`,
     `last ingest: ${meta.lastIngest || "never"} — sources: ${meta.sources.length > 0 ? [...meta.sources].sort().join(", ") : "none"}`,
     `pages: ${c.pages} · functionalities: ${c.functionalities} · endpoints: ${c.endpoints}${methodsPart} · params: ${c.params} · cookies: ${c.cookies}`,
     `auth: ${c.auth} endpoint(s) require auth`,
