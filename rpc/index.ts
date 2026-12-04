@@ -278,8 +278,9 @@ export interface SurfaceOverviewPayload extends SurfaceEnvelope {
   counts: SurfaceOverviewCounts;
   /** Every role in matrix order. */
   roles: SurfaceRole[];
+  /** By url. */
   pages: SurfacePageRow[];
-  /** Every functionality, in page order, then by name — the outline, the leads and the matrix screens read them. */
+  /** Every functionality in the order of `pages` — a page's rows contiguous (its `pageRef` is that page's `ref`), by name within a page. The outline, the leads and the matrix screens read them. */
   functionalities: SurfaceFunctionalityRow[];
   /** Every OPEN lead in tip order; NOT capped — the view windows. */
   leads: SurfaceLead[];

@@ -364,8 +364,13 @@ export function createSurfaceRpcHandlers(surface: SurfaceService): {
           },
           roles: capability.roles.map(({ name, rank, origin }) => ({ name, ...(rank === undefined ? {} : { rank }), origin })),
           pages,
-          // the store's order: by page, then by name
-          functionalities: store.nodesOf("Functionality").map((fn) => functionalityRow(store, tips, fn)),
+          // by page, then by name: the order of `pages` above — a page's sort key is its url, which
+          // is its functionalities' pageRef — with a page's rows contiguous. NOT the store's order:
+          // its qualified names sort `/app/cart` before `/app` (`/` sorts before `:`).
+          functionalities: store
+            .nodesOf("Functionality")
+            .map((fn) => functionalityRow(store, tips, fn))
+            .sort((a, b) => byString(a.pageRef, b.pageRef) || byString(a.name, b.name)),
           // NOT capped — the view windows
           leads: leads.map((tip) => leadRow(store, tip)),
         };
