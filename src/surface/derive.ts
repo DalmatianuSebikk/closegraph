@@ -129,7 +129,8 @@ function gateRolesCap(store: SurfaceStore, input: IngestInput, target: string): 
   }
   const additions = [...wouldAdd].sort();
   if (existing.length + additions.length > ROLES_CAP) {
-    throw new Error(`roles cap exceeded (${ROLES_CAP}): existing ${existing.join(", ")}; would add ${additions.join(", ")}`);
+    // `existing none` when the target has no roles yet — never a dangling `existing ;`
+    throw new Error(`roles cap exceeded (${ROLES_CAP}): existing ${existing.length > 0 ? existing.join(", ") : "none"}; would add ${additions.join(", ")}`);
   }
   return additions;
 }
