@@ -72,11 +72,15 @@ may cite earlier evidence.
 ## Surface rules (roles, tips, testing)
 
 The surface tools map what a site does and who can do it; they never send a
-request. From what was ingested they derive **tips** — leads to verify, never
-confirmed bugs, and none for an out-of-scope node. A **role gap** is a role
-that reached an endpoint although the functionality is not intended for it.
-Markers: `!!!` an open role gap or a confirmed verdict · `!!` evidence-backed ·
-`!` name-only. Rules for the agent that feeds them:
+request. Their **tips** are leads to verify, never confirmed bugs, and none for
+an out-of-scope node. Tips are computed on every read from the stored
+observations and claims, and are never stored themselves — a per-store
+in-memory cache is all that holds them. A **role gap** is a role that reached
+an endpoint although the functionality is not intended for it — unless ranks
+excuse it: a role ranked at or above the lowest-ranked intended role is
+allowed, and no gap is reported for it. Markers: `!!!` an open role gap or a
+confirmed verdict · `!!` evidence-backed · `!` name-only. Rules for the agent
+that feeds them:
 
 - **Tag every observation with `as: { role }`** — `anonymous` for traffic with
   no credentials. One tag per role, never per account (`editor`, not
@@ -102,8 +106,9 @@ Markers: `!!!` an open role gap or a confirmed verdict · `!!` evidence-backed �
   `cross-origin-resource-policy`, `cross-origin-embedder-policy`,
   `x-permitted-cross-domain-policies`. Never send a cookie value, a token, or
   the value of any other header.
-- **The ingest schema is strict**: an undocumented observation field is
-  rejected, not ignored — send what the tool's schema names, nothing else.
+- **Only the documented observation fields are kept** — closegraph stores what
+  the tool's schema names and nothing else; a field it does not name is
+  dropped, not stored. Send only those.
 - **Declare the roles the analyst gave** in `roles` (`origin: "given"`, with
   `rank` for a privilege order). Create accounts only where the site has
   public sign-up, say what you created, never pay, and never invent a rank — a
@@ -121,13 +126,23 @@ Markers: `!!!` an open role gap or a confirmed verdict · `!!` evidence-backed �
   anything state-changing, never touch an out-of-scope node, SSRF and race
   techniques need an explicit go-ahead, nothing destructive.
 - **After a test, close the loop**: ingest the raw observations (tagged with
-  `as`) and post a verdict (`claims.verdicts`) — `confirmed`,
-  `not-exploitable` or `inconclusive`. It goes on the lead's **subject**, the
-  ref the prompt names as `Subject:` — the one printed on the tip line
-  (`METHOD /path` for an endpoint, `<page-url> :: <name>` for a
-  functionality; a rolled-up line names it with `[on <ref>]`). Its `evidence`
-  cites the observation ids of the same call or the stored ids of earlier
-  ingests (`batch:<n>/<id>`).
+  `as`) and post a verdict in `claims.verdicts` — `{ ref, ruleId, outcome,
+  note?, evidence }` with the outcome `confirmed`, `not-exploitable` or
+  `inconclusive`; it is stored per subject and rule, the latest verdict
+  winning. The `ref` is the lead's **subject** — the one the prompt names as
+  `Subject:`, printed on the lead line (`METHOD /path` for an endpoint,
+  `<page-url> :: <name>` for a functionality; a rolled-up line names it with
+  `[on <ref>]`). The `ruleId` is the rule named in parentheses at the end of
+  that line in `closegraph_surface_report`
+  (`GET /search — try XSS (xss-reflected-html)`); the prompt does not name
+  it. A verdict without a `ref` or a `ruleId` rejects the whole call. Its
+  `evidence` cites the observation ids of the same call or the stored ids of
+  earlier ingests (`batch:<n>/<id>`).
+- **Snapshots are format v2**; an older one is converted the first time it is
+  read. A target whose snapshot was written by a newer closegraph opens
+  read-only: the surface tools and `/surface` show the notice
+  `snapshot written by a newer closegraph — upgrade` and no data, and ingest
+  refuses rather than replace the snapshot — upgrade, do not re-ingest.
 
 ## CLI: export a committable graph.json + post-commit freshness
 

@@ -32,10 +32,15 @@ leads (role gaps and tips, confirmed and gaps first), `3` matrix (functionality 
 role: `ok` · `denied` · `~` partial · `?` never exercised as that role), and an
 inspector (`i`, not on the matrix) with each node's tips and verdicts. `t` hands
 the selected tip to your agent as a prompt — the plugin sends nothing itself.
-`?` lists the keys and the markers. On a wide window an open page draws as cards:
-functionality cards beside their endpoint cards, calls arrows between. That
-layout starts at 80 columns; the endpoint cards need 119 with the inspector open;
-below that they are dropped, and the screen says how many.
+`?` lists the keys and the markers. On the outline, with the cursor on a
+functionality or endpoint row inside an open page, a wide window draws that page
+as cards — functionality cards beside their endpoint cards, calls arrows between
+(on the page's own row the list is drawn). That layout starts at 80 columns; the
+endpoint cards need 119 with the inspector open; below that they are dropped, and
+the screen says how many. Surface snapshots are format v2 (older ones are
+converted on first read); one written by a newer closegraph opens read-only with
+the notice `snapshot written by a newer closegraph — upgrade` and no data —
+upgrade rather than re-ingest.
 
 Everything the graph says is **deterministic** — parsed with ts-morph's type
 checker, not guessed by a model. Stale graph? It tells you.
@@ -82,10 +87,9 @@ bun run src/cli.ts <repo> hook uninstall
 
 `!!!` high · `!` medium · unmarked low. Based on **entry-point reach** and
 fan-in — explainable in one line, no ML. Real vulnerability *rules* (dangerous
-sinks, `eval`, SQL concat, missing await…) are **Plan 6** — not started; it will
-derive findings per graph handle and persist nothing. For web targets the
-surface tools already give evidence-backed **tips** (leads to verify, never
-confirmed bugs).
+sinks, `eval`, SQL concat, missing await…) are **Plan 6** — not started. For web
+targets the surface tools already give **tips** (leads to verify, never confirmed
+bugs).
 
 ## Status
 
