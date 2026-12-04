@@ -154,20 +154,28 @@ function containing(names: readonly string[], words: readonly string[]): string[
   return hits;
 }
 
-/** The path's segments, folded — a `{placeholder}` is no name and is skipped. */
-const pathSegments = (path: string): string[] =>
-  path.split("/").filter((segment) => segment !== "" && !/^\{[^}]*\}$/.test(segment)).map(foldName);
-
-/** Some segment IS one of the words: `me` matches `/me`, never `/home`. */
-function segmentIs(path: string, words: readonly string[]): boolean {
-  const folded = words.map(foldName);
-  return pathSegments(path).some((segment) => folded.includes(segment));
-}
-
-/** Some segment CONTAINS one of the words, so plurals count: `notify` matches `/notifications`. */
-function segmentHas(path: string, words: readonly string[]): boolean {
-  const folded = words.map(foldName);
-  return pathSegments(path).some((segment) => folded.some((word) => segment.includes(word)));
+/**
+ * Some segment of the path holds one of the `words` as whole words — never as a sub-string:
+ * `pin` matches `/pin` and `/2fa/pin`, not `/ping`; `reset` matches `/password-reset`, not
+ * `/presets`. A segment's words are its alphanumeric runs (`password-reset` → `password`, `reset`;
+ * `.env` → `env`), folded like the token, and a token may span consecutive words (`signin` —
+ * `/sign-in`, `/user-sign-in`; `apidocs` — `/v3/api-docs.yaml`). A `{placeholder}` is no name.
+ */
+function segmentHasWord(path: string, words: readonly string[]): boolean {
+  const tokens = new Set(words.map(foldName));
+  const segments = path.split("/").filter((segment) => segment !== "" && !/^\{[^}]*\}$/.test(segment));
+  return segments.some((segment) => {
+    const runs = segment.split(/[^\p{L}\p{N}]+/u).filter((run) => run !== "");
+    // every run of consecutive words, folded: `sign`, `signin` for `/sign-in`
+    for (let from = 0; from < runs.length; from++) {
+      let compound = "";
+      for (const run of runs.slice(from)) {
+        compound += foldName(run);
+        if (tokens.has(compound)) return true;
+      }
+    }
+    return false;
+  });
 }
 
 /**
@@ -498,8 +506,8 @@ export const TIP_RULES: TipRule[] = [
     when: (s) => {
       const names = matching(s.params, ["template", "tpl", "expr", "eval", "render", "format", "message"]);
       const path = endpointPath(s.node);
-      // render/send-like: mailing, templating, documents — a whole word inside a segment
-      const renderLike = segmentHas(path, [
+      // render/send-like: templates, mail, documents — a whole word of a segment
+      const renderLike = segmentHasWord(path, [
         "render", "send", "mail", "template", "preview", "print", "export", "notify", "invite", "sms", "message",
         "pdf", "report", "invoice", "receipt", "newsletter",
       ]);
@@ -551,7 +559,7 @@ export const TIP_RULES: TipRule[] = [
         ["role", "isAdmin", "permissions", "plan", "balance", "verified", "ownerId"],
       );
       const path = endpointPath(s.node);
-      if (names.length === 0 || !segmentIs(path, ["me", "my", "profile", "account", "settings", "preferences", "password", "personal", "user"])) return undefined;
+      if (names.length === 0 || !segmentHasWord(path, ["me", "my", "profile", "account", "settings", "preferences", "password", "personal", "user"])) return undefined;
       return { why: `body ${looksLike(names, "a privileged field", "privileged fields")}, on a self-service-like path (\`${path}\`)` };
     },
   },
@@ -584,8 +592,8 @@ export const TIP_RULES: TipRule[] = [
     subject: "endpoint",
     when: (s) => {
       const path = endpointPath(s.node);
-      // the words sit inside a segment: `/wp-admin`, `/management`, `/internal-api`
-      if (s.node.attrs.requiresAuth === true || !segmentHas(path, ["admin", "manage", "dashboard", "console", "internal"])) return undefined;
+      // the words are whole words of a segment: `/wp-admin`, `/admin-panel`, `/internal-api`
+      if (s.node.attrs.requiresAuth === true || !segmentHasWord(path, ["admin", "manage", "dashboard", "console", "internal"])) return undefined;
       return { why: `\`${path}\` looks like an admin path and was never challenged (absence is not proof)` };
     },
   },
@@ -599,9 +607,9 @@ export const TIP_RULES: TipRule[] = [
     subject: "endpoint",
     when: (s) => {
       const path = endpointPath(s.node);
-      // `.env` / `.git` are whole segments — `env` inside `environment` and `git` inside `digital` leak nothing;
-      // the longer words sit inside a segment too: `phpinfo.php`, `swagger-ui`, `v3/api-docs`
-      const sensitive = segmentIs(path, [".env", ".git"]) || segmentHas(path, ["actuator", "phpinfo", "debug", "console", "swagger", "api-docs"]);
+      // whole words only: `env` inside `environment` and `git` inside `digital` leak nothing, while a word
+      // may sit inside a segment: `phpinfo.php`, `swagger-ui`, `/v3/api-docs`, `.env.production`
+      const sensitive = segmentHasWord(path, [".env", ".git", "actuator", "phpinfo", "debug", "console", "swagger", "api-docs"]);
       const answered = successStatuses(s.node);
       if (!sensitive || answered.length === 0) return undefined;
       return {
@@ -821,8 +829,8 @@ export const TIP_RULES: TipRule[] = [
     subject: "endpoint",
     when: (s) => {
       const path = endpointPath(s.node);
-      // the words sit inside a segment: `/forgot-password`, `/api/reset`, `/account/recover`
-      if (!segmentHas(path, ["reset", "forgot", "recover"])) return undefined;
+      // the words are whole words of a segment: `/forgot-password`, `/api/reset`, `/account/recover`
+      if (!segmentHasWord(path, ["reset", "forgot", "recover"])) return undefined;
       return { why: `\`${path}\` looks like a password reset path` };
     },
   },
@@ -836,8 +844,8 @@ export const TIP_RULES: TipRule[] = [
     subject: "endpoint",
     when: (s) => {
       const path = endpointPath(s.node);
-      // the words sit inside a segment: `/sign-in`, `/otp/send`, `/2fa/verify`, `/wp-login.php`
-      if (!segmentHas(path, ["login", "signin", "otp", "2fa", "verify", "pin"])) return undefined;
+      // the words are whole words of a segment: `/sign-in`, `/otp/send`, `/2fa/verify`, `/wp-login.php`
+      if (!segmentHasWord(path, ["login", "signin", "otp", "2fa", "verify", "pin"])) return undefined;
       return { why: `\`${path}\` looks like a login or verification path` };
     },
   },
@@ -879,8 +887,8 @@ export const TIP_RULES: TipRule[] = [
     subject: "functionality",
     needsGoAhead: true,
     when: (s) => {
-      // state-changing endpoints with a side-effect word inside a segment: `/transfers`, `/api/redeem`, `/cancel`
-      const effects = s.endpoints.filter((e) => isStateChanging(e.method) && segmentHas(e.path, ["transfer", "withdraw", "redeem", "refund", "invite", "checkout", "cancel"]));
+      // state-changing endpoints with a side-effect word as a whole word of a segment: `/transfer`, `/api/redeem`, `/bank-transfer`
+      const effects = s.endpoints.filter((e) => isStateChanging(e.method) && segmentHasWord(e.path, ["transfer", "withdraw", "redeem", "refund", "invite", "checkout", "cancel"]));
       if (effects.length === 0) return undefined;
       return { why: reminder(`calls ${effects.map((e) => `${e.method} \`${e.path}\``).join(", ")}`) };
     },
