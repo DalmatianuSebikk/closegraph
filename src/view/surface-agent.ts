@@ -110,13 +110,16 @@ export interface SurfaceExplainInput {
 }
 
 /**
- * The IDE prompt style (`buildChatContextPrefix` in ide-agent.ts): a focus line
- * naming the node, then only what exists — the facts verbatim, and a tips block
+ * The IDE prompt style (`buildExplainPrompt` in ide-agent.ts): a focus line naming
+ * the node, then the ask — the route injects this as the whole prompt, so the
+ * instruction rides inside it, and "do not send anything" with it: explaining is a
+ * read, never a test — then only what exists: the facts verbatim, and a tips block
  * only when there is a tip to list.
  */
 export function buildSurfaceExplainPrompt(input: SurfaceExplainInput): string {
   return [
     `[surface focus: ${input.target} — ${input.ref}]`,
+    "Explain in ONE short paragraph what this node is and what its tips mean; do not send anything.",
     ...input.facts,
     ...(input.tips.length > 0 ? ["Tips:", ...bullets(input.tips)] : []),
   ].join("\n");
