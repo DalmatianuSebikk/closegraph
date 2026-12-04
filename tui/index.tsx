@@ -89,11 +89,42 @@ function unavailable(err: unknown): UnavailablePayload {
 
 type Client = ReturnType<typeof usePlugin>["client"]
 
+/**
+ * The server evicts an idle location and re-boots it on the next request: a call
+ * that lands a few milliseconds before the plugin finished loading there is
+ * thrown back. So a THROWN call is tried again — up to RPC_RETRY_ATTEMPTS calls,
+ * RPC_RETRY_MS apart — and only that: whatever comes back is an answer, returned
+ * as is. After the last attempt the last error is rethrown (a bridge turns it
+ * into `unavailable`). `wait` is the pause between attempts; a test passes its own.
+ */
+export const RPC_RETRY_ATTEMPTS = 6; // total attempts
+export const RPC_RETRY_MS = 250; // wait between attempts
+
+/** What a bridge needs of the host's `client.rpc.call`: a method by name and its input, answered with `output`. */
+type RpcCall = (request: { rpcID: string; method: string; input?: unknown }) => Promise<{ output?: unknown }>
+
+export async function callRpc<T>(
+  client: Client,
+  method: string,
+  input: unknown,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+): Promise<T> {
+  const call = client.rpc.call as RpcCall
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const result = await call({ rpcID: "closegraph", method, input })
+      return result.output as T
+    } catch (err) {
+      if (attempt >= RPC_RETRY_ATTEMPTS) throw err
+      await wait(RPC_RETRY_MS)
+    }
+  }
+}
+
 function filesViaRpc(client: Client, root: string): () => Promise<FilesPayload> {
   return async () => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "files", input: { root } })
-      return result.output as FilesPayload
+      return await callRpc<FilesPayload>(client, "files", { root })
     } catch (err) {
       return unavailable(err)
     }
@@ -103,8 +134,7 @@ function filesViaRpc(client: Client, root: string): () => Promise<FilesPayload> 
 function fileSymbolsViaRpc(client: Client, root: string): (file: string) => Promise<FileSymbolsPayload> {
   return async (file: string) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "fileSymbols", input: { file, root } })
-      return result.output as FileSymbolsPayload
+      return await callRpc<FileSymbolsPayload>(client, "fileSymbols", { file, root })
     } catch (err) {
       return unavailable(err)
     }
@@ -114,8 +144,7 @@ function fileSymbolsViaRpc(client: Client, root: string): (file: string) => Prom
 function nodeDetailViaRpc(client: Client, root: string): (ref: string) => Promise<NodeDetailPayload> {
   return async (ref: string) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "nodeDetail", input: { ref, root } })
-      return result.output as NodeDetailPayload
+      return await callRpc<NodeDetailPayload>(client, "nodeDetail", { ref, root })
     } catch (err) {
       return unavailable(err)
     }
@@ -125,8 +154,7 @@ function nodeDetailViaRpc(client: Client, root: string): (ref: string) => Promis
 function paletteSearchViaRpc(client: Client, root: string): (prefix: string, limit: number) => Promise<PaletteSearchPayload> {
   return async (prefix: string, limit: number) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "paletteSearch", input: { prefix, limit, root } })
-      return result.output as PaletteSearchPayload
+      return await callRpc<PaletteSearchPayload>(client, "paletteSearch", { prefix, limit, root })
     } catch (err) {
       return unavailable(err)
     }
@@ -136,8 +164,7 @@ function paletteSearchViaRpc(client: Client, root: string): (prefix: string, lim
 function egoGraphViaRpc(client: Client, root: string): (ref: string) => Promise<EgoGraphPayload> {
   return async (ref: string) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "egoGraph", input: { ref, root } })
-      return result.output as EgoGraphPayload
+      return await callRpc<EgoGraphPayload>(client, "egoGraph", { ref, root })
     } catch (err) {
       return unavailable(err)
     }
@@ -147,8 +174,7 @@ function egoGraphViaRpc(client: Client, root: string): (ref: string) => Promise<
 function egoSourceViaRpc(client: Client, root: string): (ref: string) => Promise<EgoSourcePayload> {
   return async (ref: string) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "egoSource", input: { ref, root } })
-      return result.output as EgoSourcePayload
+      return await callRpc<EgoSourcePayload>(client, "egoSource", { ref, root })
     } catch (err) {
       return unavailable(err)
     }
@@ -161,8 +187,7 @@ function fileSourceViaRpc(
 ): (input: { file: string; ref?: string }) => Promise<FileSourcePayload> {
   return async (input: { file: string; ref?: string }) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "fileSource", input: { ...input, root } })
-      return result.output as FileSourcePayload
+      return await callRpc<FileSourcePayload>(client, "fileSource", { ...input, root })
     } catch (err) {
       return unavailable(err)
     }
@@ -180,8 +205,7 @@ function fileSourceViaRpc(
 export function surfaceTargetsViaRpc(client: Client): () => Promise<SurfaceTargetsPayload | UnavailablePayload> {
   return async () => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfaceTargets", input: {} })
-      return result.output as SurfaceTargetsPayload | UnavailablePayload
+      return await callRpc<SurfaceTargetsPayload | UnavailablePayload>(client, "surfaceTargets", {})
     } catch (err) {
       return unavailable(err)
     }
@@ -194,8 +218,7 @@ export function surfaceOverviewViaRpc(
 ): () => Promise<SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload> {
   return async () => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfaceOverview", input: { target } })
-      return result.output as SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload
+      return await callRpc<SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload>(client, "surfaceOverview", { target })
     } catch (err) {
       return unavailable(err)
     }
@@ -208,8 +231,7 @@ export function surfacePageViaRpc(
 ): (ref: string) => Promise<SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload> {
   return async (ref: string) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfacePage", input: { target, ref } })
-      return result.output as SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload
+      return await callRpc<SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload>(client, "surfacePage", { target, ref })
     } catch (err) {
       return unavailable(err)
     }
@@ -222,8 +244,7 @@ export function surfaceDetailViaRpc(
 ): (ref: string) => Promise<SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload> {
   return async (ref: string) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfaceDetail", input: { target, ref } })
-      return result.output as SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload
+      return await callRpc<SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload>(client, "surfaceDetail", { target, ref })
     } catch (err) {
       return unavailable(err)
     }
@@ -234,8 +255,11 @@ export function surfaceDetailViaRpc(
 export function surfacePaletteViaRpc(client: Client, target: string): (query: string, limit: number) => Promise<PaletteSearchLike> {
   return async (query: string, limit: number) => {
     try {
-      const result = await client.rpc.call({ rpcID: "closegraph", method: "surfacePalette", input: { target, query, limit } })
-      const payload = result.output as SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload
+      const payload = await callRpc<SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload>(client, "surfacePalette", {
+        target,
+        query,
+        limit,
+      })
       if ("error" in payload) return payload.error === "unavailable" ? payload : { matches: [], source: "built" }
       return { matches: payload.matches, source: "built" }
     } catch (err) {
