@@ -269,6 +269,9 @@ function inspectorTipText(tip: SurfaceTipRow, inspected: string): string {
 /** `tested: <outcome> — <note>`: a stored verdict in the view's words, the note `—` when none was given. */
 const testedText = (outcome: SurfaceVerdictOutcome, note: string | undefined): string => `tested: ${outcome} — ${note ?? "—"}`;
 
+/** `wired to (N): <ref>, <ref>` — the query tool's line for a functionality's wiring, off the payload's structured list: the explain prompt's fact (the inspector lists the wires one per line instead, each a jump). */
+const wiredToLine = (wiredTo: NonNullable<SurfaceDetailPayload["wiredTo"]>): string => `wired to (${wiredTo.length}): ${wiredTo.map((wire) => wire.ref).join(", ")}`;
+
 /** One lead or tip row as the prompt's input — the fields the two row kinds share; the subject is passed in, since a lead names it `ref` and a detail's tip `onRef`. */
 function tipInput(base: Pick<TestTipInput, "target" | "scope" | "roles" | "evidence">, tip: SurfaceLead | SurfaceTipRow, ref: string): TestTipInput {
   return {
@@ -377,7 +380,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
         const unfolded = foldable && !folded.has(fn.ref);
         add(
           { kind: "functionality", ref: fn.ref, pageRef: page.ref },
-          { ref: fn.ref, depth: 1, marker: fn.marker, expandable: foldable, expanded: unfolded, ...scoped(`${fn.name} — ${card?.description ?? "—"}`, fn.outOfScope) },
+          // what it does comes off the overview's own row: it reads the same with the page closed, before any card is on hand; `—` when nothing is recorded
+          { ref: fn.ref, depth: 1, marker: fn.marker, expandable: foldable, expanded: unfolded, ...scoped(`${fn.name} — ${fn.description ?? "—"}`, fn.outOfScope) },
         );
         if (!unfolded || card === undefined) continue;
         for (const endpoint of card.endpoints) {
@@ -475,9 +479,14 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return page === undefined ? undefined : { page, selectedRef: item.ref };
   }
 
-  /** The inspector, in reading order: the node's facts, who reached it, its access claim, its tips with the exact remainder counted, the verdicts, the evidence likewise, and the scope flag. */
+  /** The inspector, in reading order: the node's facts, its wiring (a functionality's), who reached it, its access claim, its tips with the exact remainder counted, the verdicts, the evidence likewise, and the scope flag. */
   function detailLines(d: SurfaceDetailPayload): InspectorLine[] {
     const lines: InspectorLine[] = d.facts.map((text) => ({ text }));
+    // one line per wire, each carrying its ref: the outline's row of that functionality is a jump away
+    if (d.wiredTo !== undefined) {
+      lines.push({ text: `wired to (${d.wiredTo.length})` });
+      for (const wire of d.wiredTo) lines.push({ text: wire.name, ref: wire.ref });
+    }
     if (d.rolesLine !== undefined) lines.push({ text: `roles: ${d.rolesLine}` });
     if (d.intended !== undefined) lines.push({ text: intendedLine(d.intended) });
     lines.push({ text: `tips (${d.tips.total})` });
@@ -1048,7 +1057,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return buildSurfaceExplainPrompt({
       target: overview.target,
       ref: f.ref,
-      facts: detail?.facts ?? [],
+      // a functionality's wiring rides the payload structured: for the prompt it is the query tool's own line again, by ref — the form the agent drills with
+      facts: [...(detail?.facts ?? []), ...(detail?.wiredTo === undefined ? [] : [wiredToLine(detail.wiredTo)])],
       tips,
       ...(detail !== undefined ? { tipsTotal: detail.tips.total } : {}),
     });

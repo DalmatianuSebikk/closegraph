@@ -244,6 +244,8 @@ export interface SurfaceMatrixCell {
 export interface SurfaceFunctionalityRow {
   ref: string;
   name: string;
+  /** What the functionality does, as its claim declared it; absent when none is recorded. */
+  description?: string;
   /** The ref of the page it sits on. */
   pageRef: string;
   /** The strongest marker beneath the functionality, its endpoints' included. */
@@ -378,6 +380,14 @@ export interface SurfaceDetailPayload extends SurfaceEnvelope {
   rolesLine?: string;
   /** A functionality's access claim. */
   intended?: { roles: string[]; provenance: "declared" | "agent-inferred"; because: string };
+  /**
+   * A functionality's wiring: the functionalities wired to it (`wires` edges,
+   * both directions), by ref — the form the outline's rows and `surfaceDetail`
+   * use, so a line that carries one is a jump to it. What the query tool prints
+   * as `wired to (N): …` is this list, so that line is not among `facts`.
+   * Absent on every other kind.
+   */
+  wiredTo?: { ref: string; name: string }[];
   /** At most 10 shown; `total` is the exact count. */
   tips: { total: number; shown: SurfaceTipRow[] };
   /** Every verdict the node's tips can show, each naming the node it is stored on. */

@@ -202,29 +202,39 @@ function endpointCard(store: SurfaceStore, tips: Map<string, Tip[]>, node: Surfa
   };
 }
 
+/** A functionality's description as its claim declared it; absent when none is recorded — the overview's row and the page's card read the same one. */
+const descriptionOf = (node: SurfaceNode): { description?: string } =>
+  typeof node.attrs.description === "string" ? { description: node.attrs.description } : {};
+
+/** A functionality's wiring — the `wires` edges at either end of it — as a payload lists it: by ref (`<pageRef> :: <name>`), the form the outline's rows and `surfaceDetail` accept. */
+function wiredOf(store: SurfaceStore, node: SurfaceNode): { ref: string; name: string }[] {
+  return functionalityLinks(store, node).wiredTo.map((other) => ({ ref: refOf(store, other), name: other.name }));
+}
+
 /** A functionality as a page lists it: its claim, its matrix, its wiring and its endpoint cards. */
 function pageFunctionality(store: SurfaceStore, tips: Map<string, Tip[]>, node: SurfaceNode): SurfacePageFunctionality {
   const capability = capabilityOf(store);
-  const { endpoints, wiredTo } = functionalityLinks(store, node);
+  const { endpoints } = functionalityLinks(store, node);
   return {
     ref: refOf(store, node),
     name: node.name,
-    ...(typeof node.attrs.description === "string" ? { description: node.attrs.description } : {}),
+    ...descriptionOf(node),
     marker: markerFor(functionalityTips(store, tips, node.id)),
     outOfScope: node.outOfScope,
     ...intendedFields(capability.intent.get(node.id), true),
     matrix: matrixOf(capability.byFunctionality.get(node.id), capability.roles),
-    wiredTo: wiredTo.map((other) => ({ ref: refOf(store, other), name: other.name })),
+    wiredTo: wiredOf(store, node),
     endpoints: endpoints.map((endpoint) => endpointCard(store, tips, endpoint)),
   };
 }
 
-/** A functionality as the overview lists it — one row, no cards. */
+/** A functionality as the overview lists it — one row, no cards: enough for the outline to say what it is while its page is closed. */
 function functionalityRow(store: SurfaceStore, tips: Map<string, Tip[]>, node: SurfaceNode): SurfaceFunctionalityRow {
   const capability = capabilityOf(store);
   return {
     ref: refOf(store, node),
     name: node.name,
+    ...descriptionOf(node),
     pageRef: String(node.attrs.pageRef),
     marker: markerFor(functionalityTips(store, tips, node.id)),
     outOfScope: node.outOfScope,
@@ -235,11 +245,12 @@ function functionalityRow(store: SurfaceStore, tips: Map<string, Tip[]>, node: S
 
 /**
  * The inspector's sections: the query tool's own fact lines for the kind, and
- * — behind their own field, where the payload has one — the roles line and the
- * intended roles. What the tool prints as a tips block is the payload's
- * `tips` and `verdicts`; its `out of scope:` line is the `outOfScope` flag.
+ * — behind their own field, where the payload has one — the roles line, the
+ * intended roles and the wiring. What the tool prints as a tips block is the
+ * payload's `tips` and `verdicts`; its `out of scope:` line is the `outOfScope`
+ * flag.
  */
-function inspect(store: SurfaceStore, node: SurfaceNode): Pick<SurfaceDetailPayload, "facts" | "rolesLine" | "intended"> {
+function inspect(store: SurfaceStore, node: SurfaceNode): Pick<SurfaceDetailPayload, "facts" | "rolesLine" | "intended" | "wiredTo"> {
   switch (node.kind) {
     case "Endpoint": {
       const s = endpointSections(store, node);
@@ -252,9 +263,12 @@ function inspect(store: SurfaceStore, node: SurfaceNode): Pick<SurfaceDetailPayl
     case "Functionality": {
       const s = functionalitySections(store, node);
       const intent = capabilityOf(store).intent.get(node.id);
+      // the tool's `calls (N): …` line is a fact; the one after it, `wired to (N): …`, is the payload's `wiredTo` — one entry per wire — and is left out here, as the `intended for` line is
+      const [calls] = s.flow;
       return {
-        facts: [...s.head, ...s.flow, `matrix: ${s.matrix}`, s.evidence],
+        facts: [...s.head, calls, `matrix: ${s.matrix}`, s.evidence],
         ...(intent === undefined ? {} : { intended: { roles: intent.roles, provenance: intent.provenance, because: intent.because } }),
+        wiredTo: wiredOf(store, node),
       };
     }
     case "Page":
