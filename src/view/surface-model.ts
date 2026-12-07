@@ -225,6 +225,9 @@ interface Focus {
   lead?: SurfaceLead;
 }
 
+/** What `t` finds: the prompt to inject, or the footer line that says why there is none. */
+type TestPick = { prompt: string } | { notice: string };
+
 /**
  * A load in flight, with the counters it started under. One that a newer screen or
  * inspector load has superseded can no longer land (its answer is dropped), so
@@ -990,9 +993,6 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return { ref, ...(detail !== undefined ? { detail } : {}), ...(picked !== undefined && picked.ref === ref ? { lead: picked } : {}) };
   }
 
-  /** What `t` finds: the prompt to inject, or the footer line that says why there is none. */
-  type TestPick = { prompt: string } | { notice: string };
-
   /**
    * The pick of `t`. A lead the analyst selected is the pick — tested as it stands,
    * unless it is confirmed: a finding is never tested again by a key, and `t` only
@@ -1000,8 +1000,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
    * (untested, or tested without an answer): those the inspector shows, then the
    * node's own leads its cap left out — `overview.leads` is uncapped, and they
    * follow the shown ones in tip order. `undefined` when there is nothing to test
-   * with no detail on hand — and an out-of-scope node is never a test, whatever its
-   * payload says.
+   * (no detail on hand, or no tip still open) — and an out-of-scope node is never
+   * a test, whatever its payload says.
    */
   function testPick(): TestPick | undefined {
     const f = focus();
@@ -1009,9 +1009,9 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     // a lead row and a detail's tip row carry no observation ids, and a tip's evidence is never padded with its node's: the prompt cites none.
     // Its scope rules are render.ts's scope lines: a rule nothing can match reaches the agent flagged, verbatim.
     const base = { target: overview.target, scope: overview.scope.map(scopeRuleLine), roles: overview.roles.map((role) => role.name), evidence: [] };
-    if (f.lead !== undefined) {
-      const lead = f.lead;
-      return lead.outcome === "confirmed" ? { notice: testedText(lead.outcome, lead.note) } : { prompt: buildTestTipPrompt(tipInput(base, lead, lead.ref)) };
+    const picked = f.lead;
+    if (picked !== undefined) {
+      return picked.outcome === "confirmed" ? { notice: testedText(picked.outcome, picked.note) } : { prompt: buildTestTipPrompt(tipInput(base, picked, picked.ref)) };
     }
     if (f.detail === undefined) return undefined;
     // a candidate and its subject: a detail's tip names it `onRef`, a lead `ref`
