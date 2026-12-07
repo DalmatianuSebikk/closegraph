@@ -56,18 +56,33 @@ observations — no fetching by the plugin, the agent collects. Four steps:
    semantics as claims: functionalities (`name`, `pageUrl`, `description`,
    `evidence` citing the observation ids just ingested) and wiring
    (`from`/`to` functionality names). `scope` (url-prefix rules) REPLACES the
-   target's scope and is echoed back — set it from the user's words only.
+   target's scope and is echoed back — set it from the user's words only. A
+   call the plugin rejects stores nothing: the target keeps the state it had.
+   A claim it cannot apply is rejected on its own and listed under
+   `rejected claims:` in the summary; the rest of the call is stored.
 3. **Orient** — `closegraph_surface_report` (no target lists all targets; with
    target: scope, freshness, method mix, auth-gated endpoints, out-of-scope
-   discoveries, unmapped endpoints). Drill with `closegraph_surface_query`.
-4. **Verify** — burp `send_http1_request` / `send_http2_request` to confirm a
-   hypothesis about an endpoint; hand interesting requests to the user via
-   `create_repeater_tab` / `send_to_intruder`. Scope is the user's — never
-   widen it silently; out-of-scope discoveries stay flagged, not merged.
+   discoveries, unmapped endpoints). Drill with `closegraph_surface_query`. An
+   index that cannot be read is reported as unreadable — never as "no targets".
+4. **Verify** — test one lead at a time, and only one the analyst picked: in
+   the TUI, `t` hands it over as a prompt. The prompt carries the rules: stay
+   in scope (with no scope rules recorded, confirm the scope with the analyst
+   first), read-only unless told otherwise, stop and ask before anything
+   state-changing, never touch an out-of-scope node, SSRF and race techniques
+   need an explicit go-ahead, nothing destructive. burp `send_http1_request` /
+   `send_http2_request` to confirm a hypothesis about an endpoint; hand
+   interesting requests to the user via `create_repeater_tab` /
+   `send_to_intruder`. Scope is the user's — never widen it silently;
+   out-of-scope discoveries stay flagged, not merged. When done, close the
+   loop: ingest the raw observations with `closegraph_surface_ingest`, tagging
+   each with `as: { role }`, and post a verdict on the lead's subject for its
+   rule, citing their ids ("After a test, close the loop" below).
 
 Observations are the ground truth: record what you saw, not what you assume.
-Ids are stable across sessions (stored, deduped by signature) — later claims
-may cite earlier evidence.
+Ids are stable across sessions (stored, deduped by signature — method, path,
+params, status, role, scheme and request content type, so `http://x/a` and
+`https://x/a`, or a JSON and an XML body on one route, are two observations) —
+later claims may cite earlier evidence.
 
 ## Surface rules (roles, tips, testing)
 
@@ -89,8 +104,12 @@ that feeds them:
   is stored.
 - **Urls are stored as origin + path.** Query strings and fragments are dropped
   when an observation's url, a page url or a `location` value is stored; send
-  params in `params`, never in the url. A scope rule containing `?` or `#` is
-  rejected.
+  params in `params`, never in the url. A scope rule containing `?` or `#` — or
+  credentials (`https://user:pass@host/`, which would be stored and echoed
+  whole) — is rejected. A rule already stored with `?` or `#` matches
+  nothing, since stored urls have neither: the report and the ingest summary
+  flag it on their `scope:` lines — replace it. A request's `contentType` is
+  stored as its MIME type alone; parameters are dropped.
 - **Response headers: names and allowed values only.** Send every header name
   in `response.headerNames`. `response.headers` carries values for a fixed
   allowlist of 27 names — anything else rejects the whole call, as does
@@ -112,19 +131,26 @@ that feeds them:
 - **Declare the roles the analyst gave** in `roles` (`origin: "given"`, with
   `rank` for a privilege order). Create accounts only where the site has
   public sign-up, say what you created, never pay, and never invent a rank — a
-  `rank` on any other role rejects the whole call. The ingest summary lists
-  new roles by origin (`agent-created:` / `given:`).
+  `rank` on any other role, or one that is not a finite number, rejects the
+  whole call. The ingest summary lists new roles by origin
+  (`agent-created:` / `given:`).
 - **Replay read-only requests freely** (GET/HEAD/OPTIONS) under every role;
   list state-changing ones and wait for a go-ahead.
 - **Access claims are guesses unless relayed**: an access claim
   (`claims.access`) says which roles a functionality is intended for — post
   `provenance: "declared"` only for what the analyst said. An agent's guess
-  never overwrites a declaration.
+  never overwrites a declaration. The claim's name resolves within its
+  `pageUrl` when it sends one — the same functionality name on two pages is
+  two functionalities; without a `pageUrl` the name must be unique, or the
+  claim is rejected as ambiguous.
 - **A tip is tested only when the analyst picks it.** The prompt tells you the
   rules: stay in scope (with no scope rules recorded, confirm the scope with
   the analyst first), read-only unless told otherwise, stop and ask before
   anything state-changing, never touch an out-of-scope node, SSRF and race
-  techniques need an explicit go-ahead, nothing destructive.
+  techniques need an explicit go-ahead, nothing destructive. It also names
+  what it is testing: the lead's subject (`Subject:`), its rule (`Rule:`),
+  what to try (`Try:`), the CWE when the rule has one, and the scope rules —
+  flagging any that match nothing.
 - **After a test, close the loop**: ingest the raw observations (tagged with
   `as`) and post a verdict in `claims.verdicts` — `{ ref, ruleId, outcome,
   note?, evidence }` with the outcome `confirmed`, `not-exploitable` or
@@ -134,15 +160,22 @@ that feeds them:
   `<page-url> :: <name>` for a functionality; a rolled-up line names it with
   `[on <ref>]`). The `ruleId` is the rule named in parentheses at the end of
   that line in `closegraph_surface_report`
-  (`GET /search — try XSS (xss-reflected-html)`); the prompt does not name
-  it. A verdict without a `ref` or a `ruleId` rejects the whole call. Its
+  (`GET /search — try XSS (xss-reflected-html)`); the prompt names it too, on
+  its `Rule:` line. A verdict without a `ref` or a `ruleId` rejects the whole
+  call; one whose `ref` resolves to nothing, or to several nodes, is rejected
+  on its own (`unknown ref` / `ambiguous ref` under `rejected claims:`). Its
   `evidence` cites the observation ids of the same call or the stored ids of
-  earlier ingests (`batch:<n>/<id>`).
-- **Snapshots are format v2**; an older one is converted the first time it is
-  read. A target whose snapshot was written by a newer closegraph opens
-  read-only: the surface tools and `/surface` show the notice
-  `snapshot written by a newer closegraph — upgrade` and no data, and ingest
-  refuses rather than replace the snapshot — upgrade, do not re-ingest.
+  earlier ingests (`batch:<n>/<id>`). What a verdict does to
+  the lead: `not-exploitable` takes it out of the leads; `confirmed` keeps it
+  listed, first, and the TUI's `t` never offers it for testing again — it
+  only says the lead was tested; `inconclusive` leaves it open, and the next
+  prompt for it carries that verdict (`Tested before:`).
+- **Surface snapshots are format v2**; an older one is converted in memory
+  when it is read and saved as v2 at the next save. A target whose snapshot
+  was written by a newer closegraph opens read-only: the surface tools and
+  `/surface` show the notice `snapshot written by a newer closegraph —
+  upgrade` and no data, and ingest refuses rather than replace the snapshot —
+  upgrade, do not re-ingest.
 
 ## CLI: export a committable graph.json + post-commit freshness
 
