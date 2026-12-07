@@ -31,6 +31,7 @@ import { ideLayout, toSegments, type IdeCard, type IdeColumn, type IdeSegment } 
 import type { EntryFileViewState, EntryRow, FileListState } from "../src/view/ide-entry-model.js"
 import { reconcileWires } from "../src/view/ide-entry-model.js"
 import { cardsForPage, surfaceLayout } from "../src/view/surface-layout.js"
+import { clipColumns, columnWidthOf } from "../src/view/text-width.js"
 import { createSurfaceModel, markerColor, SURFACE_KEYMAP, type SurfaceAction, type SurfaceRow, type SurfaceState } from "../src/view/surface-model.js"
 import { parseEndpointRef } from "../src/surface/types.js"
 import type {
@@ -2220,54 +2221,6 @@ export function surfaceOps(s: SurfaceState): { ref: string; focusLine: string; i
   return { ref, focusLine: `[surface focus: ${s.target} — ${ref}]`, items: parseEndpointRef(ref) === undefined ? [OP_EXPLAIN, OP_CUSTOM] : [OP_REPEATER, OP_EXPLAIN, OP_CUSTOM] }
 }
 
-/**
- * Code point ranges that take two terminal columns — East Asian Wide and Fullwidth: Hangul,
- * kana, the CJK ideographs and their extensions, the fullwidth forms, the emoji. Everything else
- * a surface row draws is one column, the ambiguous-width ones included (`—` `·` `›`): one cell
- * each under each of the renderer's width methods. The renderer's own `stringWidth` is not
- * exported from `@opentui/core`, so this is the route's measure of what it draws.
- */
-const WIDE_COLUMNS: readonly (readonly [number, number])[] = [
-  [0x1100, 0x115f], [0x2e80, 0x303e], [0x3041, 0x33ff], [0x3400, 0x4dbf], [0x4e00, 0x9fff], [0xa000, 0xa4cf],
-  [0xa960, 0xa97f], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe10, 0xfe19], [0xfe30, 0xfe6f],
-  [0xff00, 0xff60], [0xffe0, 0xffe6], [0x1f300, 0x1f64f], [0x1f900, 0x1f9ff], [0x20000, 0x3fffd],
-]
-/** Combining marks: drawn on the cell before them, so no column of their own. */
-const ZERO_COLUMNS: readonly (readonly [number, number])[] = [[0x0300, 0x036f], [0x1ab0, 0x1aff], [0x1dc0, 0x1dff], [0x20d0, 0x20f0], [0xfe00, 0xfe0f], [0xfe20, 0xfe2f]]
-
-const within = (ranges: readonly (readonly [number, number])[], point: number): boolean => ranges.some(([lo, hi]) => point >= lo && point <= hi)
-
-/** The terminal columns one character takes. */
-function columnsOf(char: string): number {
-  const point = char.codePointAt(0)!
-  return within(WIDE_COLUMNS, point) ? 2 : within(ZERO_COLUMNS, point) ? 0 : 1
-}
-
-/** The columns a string takes in the terminal, by code point. */
-function columnWidthOf(text: string): number {
-  let width = 0
-  for (const char of text) width += columnsOf(char)
-  return width
-}
-
-/**
- * `text` cut to `width` terminal columns — a wide character that would straddle the edge is
- * left out. The rows are clipped here and not by a sized text node: sized, a node wraps by
- * words and hides what does not fit of a word. Clipped by the same count that measures them,
- * what a row keeps beyond the cut is exactly `surfaceHiddenColumns`.
- */
-export function clipColumns(text: string, width: number): string {
-  let clipped = ""
-  let used = 0
-  for (const char of text) {
-    const columns = columnsOf(char)
-    if (used + columns > width) break
-    clipped += char
-    used += columns
-  }
-  return clipped
-}
-
 /** A list row's text cell: two columns of indent per depth, the expand glyph, the cursor, a space, then the row's text. The rows are drawn from it and measured by it. */
 function surfaceRowText(row: SurfaceRow, selected: boolean): string {
   return `${"  ".repeat(row.depth)}${row.expandable === true ? (row.expanded === true ? "▾ " : "▸ ") : "  "}${selected ? "›" : " "} ${row.text}`
@@ -2708,8 +2661,8 @@ export function SurfaceRoute(props: { target?: string }) {
   const InspectorPanel = (inspProps: { inspector: NonNullable<SurfaceState["inspector"]>; hasKeys: boolean }) => {
     const insp = inspProps.inspector
     const border = inspProps.hasKeys ? IDE_THEME.cyan : IDE_THEME.border
-    // the title is cut to its panel so the top border stays the panel's width
-    const title = ` ${insp.title.slice(0, INSPECTOR_W - 4)} `
+    // the title is already clipped to the panel's text width by the model (`…` and all), so the top border stays the panel's width
+    const title = ` ${insp.title} `
     return (
       <box flexDirection="column" width={INSPECTOR_W} flexShrink={0} backgroundColor={IDE_THEME.panel}>
         <text width={INSPECTOR_W} height={1} flexShrink={0} fg={border}>

@@ -22,6 +22,10 @@
  *   `whenSettled()` waits only for the loads that can still land.
  * - The inspector loads lazily: on `open`, and only while it is shown does a moved
  *   selection load — never on an arrow key with the inspector hidden.
+ * - The inspector's lines are wrapped in the model, to the panel's text width
+ *   (`INSPECTOR_W - 4` terminal columns): nothing it shows is cut by the panel, and a
+ *   continuation line carries the `ref` of the line it continues, so a wrapped tip,
+ *   verdict or wire is still one click target. Its title is clipped with `…`.
  * - The ops menu loads the focus node's detail when it opens and none is on hand:
  *   explain is built from it — `undefined` while it loads, never the focus line and
  *   the ask alone. A hidden inspector stays hidden, and a refresh drops what it held.
@@ -51,7 +55,9 @@ import type {
 import { intendedLine, scopeRuleLine } from "../surface/render.js";
 import { buildRepeaterPrompt, buildSurfaceExplainPrompt, buildTestTipPrompt, type TestTipInput } from "./surface-agent.js";
 import { IDE_THEME } from "./ide-theme.js";
+import { INSPECTOR_W } from "./ide-model.js";
 import type { PaletteSearchLike } from "./palette-model.js";
+import { columnWidthOf } from "./text-width.js";
 
 export type SurfaceScreen = "targets" | "outline" | "leads" | "matrix";
 
@@ -128,7 +134,7 @@ export interface SurfaceState {
   /** The panel that owns the keys. */
   panel: "list" | "inspector";
   panelIndex: 0 | 1;
-  /** All the inspector's lines; the route shows `lines.slice(scroll, scroll + height)`. */
+  /** All the inspector's lines, each soft-wrapped to the panel's text width (a continuation carries its line's `ref`); the route shows `lines.slice(scroll, scroll + height)`. */
   inspector?: { title: string; lines: { text: string; ref?: string; dim?: boolean }[]; scroll: number; height: number };
   /**
    * The ref of the node whose detail the inspector shows — present exactly when `inspector`
@@ -164,6 +170,13 @@ export function markerColor(marker: SurfaceMarker | undefined): string {
 const CHROME_ROWS = 4;
 /** The inspector panel's two border rows (tui's PanelBox draws its title inside the top one). */
 const INSPECTOR_BORDER_ROWS = 2;
+/**
+ * The inspector's text width: the panel is `INSPECTOR_W` columns wide, and its two borders
+ * with a pad column each side take four — the IDE inspector's own margin (`DESCRIBE_WRAP_W`
+ * in ide-model.ts). Measured in terminal columns (text-width.ts), the measure the route
+ * clips list rows by.
+ */
+const INSPECTOR_TEXT_W = INSPECTOR_W - 4;
 /** Narrowest terminal that draws the open page as cards; below it the outline list stays. */
 const CARDS_MIN_WIDTH = 80;
 /** Evidence ids the inspector lists; the exact remainder is counted below them. */
@@ -309,6 +322,51 @@ function messageOf(err: unknown): string {
 /** Untested, or tested without an answer — the tips engine's own definition of an open tip. */
 function isOpenTip(tip: Pick<SurfaceTipRow, "outcome">): boolean {
   return tip.outcome === undefined || tip.outcome === "inconclusive";
+}
+
+/**
+ * One inspector line soft-wrapped to the panel's text width, in terminal columns: as
+ * much as fits, broken at the last space that has a word before it; a word wider than
+ * the line is split where the line ends — a wide character never across the edge, a
+ * combining mark never off its base. A line that fits is returned as it is, indent and
+ * all (the IDE inspector's rule, ide-model.ts `wrapText`).
+ */
+function wrapLine(text: string): string[] {
+  const lines: string[] = [];
+  let rest = [...text];
+  while (columnWidthOf(rest.join("")) > INSPECTOR_TEXT_W) {
+    // what fits: code points while the columns last
+    let cut = 0;
+    let used = 0;
+    while (cut < rest.length) {
+      const columns = columnWidthOf(rest[cut]!);
+      if (used + columns > INSPECTOR_TEXT_W) break;
+      used += columns;
+      cut++;
+    }
+    let space = cut - 1;
+    while (space >= 0 && rest[space] !== " ") space--;
+    // the break: that space when a word precedes it, else where the line ends — always past the first character, so the loop ends
+    const at = Math.max(1, space >= 0 && rest.slice(0, space).some((char) => char !== " ") ? space : cut);
+    lines.push(rest.slice(0, at).join(""));
+    // the next line starts at its first character, past the space the break was made at
+    let next = at;
+    while (next < rest.length && rest[next] === " ") next++;
+    rest = rest.slice(next);
+  }
+  if (rest.length > 0 || lines.length === 0) lines.push(rest.join(""));
+  return lines;
+}
+
+/** A title too wide for the panel's text width, cut where a character would straddle and ended with `…`; one that fits, as it is. */
+function ellipsize(text: string): string {
+  if (columnWidthOf(text) <= INSPECTOR_TEXT_W) return text;
+  let kept = "";
+  for (const char of text) {
+    if (columnWidthOf(kept + char) + 1 > INSPECTOR_TEXT_W) break; // the ellipsis takes the last column
+    kept += char;
+  }
+  return `${kept}…`;
 }
 
 export function createSurfaceModel(deps: SurfaceDeps) {
@@ -513,10 +571,12 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   /** The inspector's height in lines: the list's row budget minus the panel's two border rows. */
   const inspectorHeight = (): number => Math.max(1, dims.height - CHROME_ROWS - INSPECTOR_BORDER_ROWS);
 
-  /** The inspector's lines right now: the node's once its detail landed, else the one line that says it is loading, or why it did not. */
+  /** The inspector's lines right now: the node's once its detail landed, else the one line that says it is loading, or why it did not — each wrapped to the panel's text width, a continuation carrying its line's `ref`. */
   function inspectorLines(): InspectorLine[] {
     if (inspector === undefined) return [];
-    return inspector.status === "ready" ? detailLines(inspector.payload) : [{ text: inspector.status === "loading" ? "loading…" : inspector.message, dim: true }];
+    const unwrapped: InspectorLine[] =
+      inspector.status === "ready" ? detailLines(inspector.payload) : [{ text: inspector.status === "loading" ? "loading…" : inspector.message, dim: true }];
+    return unwrapped.flatMap((line) => wrapLine(line.text).map((text) => ({ ...line, text })));
   }
 
   /** j/k while the inspector owns the keys: one line, clamped at the write against the content on show. */
@@ -529,7 +589,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     const lines = inspectorLines();
     const height = inspectorHeight();
     return {
-      title: inspector.status === "ready" ? `${inspector.payload.kind} ${inspector.payload.name}` : inspector.ref,
+      title: ellipsize(inspector.status === "ready" ? `${inspector.payload.kind} ${inspector.payload.name}` : inspector.ref),
       lines,
       scroll: clampScroll(inspScroll, lines.length, height),
       height,
@@ -1117,9 +1177,10 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   return {
     state,
 
-    /** A resize re-windows and may flip the layout; nothing is fetched again. */
+    /** A resize re-windows, may flip the layout, and brings a scroll stored for the panel's old height back inside the content; nothing is fetched again. */
     resize(next: { width: number; height: number }): void {
       dims = { ...next };
+      inspScroll = clampScroll(inspScroll, inspectorLines().length, inspectorHeight());
     },
 
     dispatch,
