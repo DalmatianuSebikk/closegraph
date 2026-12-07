@@ -19,9 +19,9 @@ whole files to understand structure or impact.
 | `closegraph_query` | Facts for 1–10 symbols per call: kind, file, signature, exported flag, direct callers and callees. Batch the refs you care about. |
 | `closegraph_blast_radius` | Impact: everything that can break when a symbol changes — transitive callers (`direction callers`, default), depth-bounded callees (`callees`), or both. |
 | `closegraph_subgraph` | The bounded ego graph around 1–5 seeds: nodes grouped by file, edge list, `depth` and `limit` caps. |
-| `closegraph_surface_ingest` | Black-box surface: store RAW observations (method, url, params, status, cookies) for one target — exactly as observed, tagged with source. Claims (functionalities, wiring) cite observation ids from this call or stored ones. |
-| `closegraph_surface_query` | One surface node by ref: functionality `page-url :: name`, page url, endpoint `METHOD /path`, or bare path (disambiguates). Facts: provenance, params, cookies, auth evidence, calling functionalities. |
-| `closegraph_surface_report` | Surface orientation: every target with counts, or one target's scope, freshness, method mix, auth-gated endpoints, out-of-scope discoveries, unmapped endpoints. |
+| `closegraph_surface_ingest` | Black-box surface: store RAW observations for one target — exactly as observed, tagged `source` and `as: { role }`: method, url, params, cookies, status, content types, response header names (allowlisted values in `headers`), Set-Cookie attributes, reflected params. Takes `roles`, `scope` and four kinds of claims — functionalities, wiring, access, verdicts — citing observation ids from this call or stored ones. |
+| `closegraph_surface_query` | One surface node by ref: functionality `page-url :: name`, page url, endpoint `METHOD /path`, or bare path (disambiguates). Facts: provenance, params, cookies, auth evidence, calling functionalities; an endpoint's roles line; a functionality's role matrix and intended-for line; a tips block for both. |
+| `closegraph_surface_report` | Surface orientation: every target with counts, or one target's scope, freshness, counts by kind and method, auth-gated endpoints, roles, leads in tip order, tested counts, never-exercised endpoints, out-of-scope discoveries, unmapped endpoints. |
 
 **Ref format:** `src/lib/util.ts#formatName` (qualifiedName). Bare symbol names
 (`formatName`, `Calculator.add`) and file paths (`src/lib/util.ts`) also resolve —
@@ -47,19 +47,27 @@ observations — no fetching by the plugin, the agent collects. Four steps:
 1. **Collect** — puppeteer: open the scope URLs, click through the target's
    functionalities (login, add-to-cart, settings…), note every XHR/fetch it
    fires. Or burp: `get_proxy_http_history` / `get_proxy_websocket_history` /
-   `get_organizer_items`. Record method, url (origin + path — closegraph drops
-   query strings and fragments when it stores them), params (with location),
-   response status, Set-Cookie names, and the page url you were on for
-   document-driven requests.
+   `get_organizer_items`. For each observation record: method, url (origin +
+   path — closegraph drops query strings and fragments when it stores them),
+   the request's content type, params (names, with location), cookie names,
+   the role the request was sent as, the response status and content type,
+   every response header name (and the values of the allowlisted ones),
+   Set-Cookie attributes (flags, never the value), the names of params whose
+   value reappeared in the body or a redirect (`reflected`), and the page url
+   you were on for document-driven requests.
 2. **Ingest** — `closegraph_surface_ingest` with the RAW observations, each
-   tagged `source` (`puppeteer`, `burp-proxy`, `openapi`…). Then attach
-   semantics as claims: functionalities (`name`, `pageUrl`, `description`,
-   `evidence` citing the observation ids just ingested) and wiring
-   (`from`/`to` functionality names). `scope` (url-prefix rules) REPLACES the
-   target's scope and is echoed back — set it from the user's words only. A
-   call the plugin rejects stores nothing: the target keeps the state it had.
-   A claim it cannot apply is rejected on its own and listed under
-   `rejected claims:` in the summary; the rest of the call is stored.
+   tagged `source` (`puppeteer`, `burp-proxy`, `burp-request`, `openapi`,
+   `manual`) and `as: { role }`. State the analyst's roles in `roles`. Then
+   attach semantics as claims, each citing observation ids from this call or
+   stored ones: functionalities (`name`, `pageUrl`, `description`, `evidence`),
+   wiring (`from`/`to` functionality names, `description`, `evidence`), access
+   — which roles a functionality is intended for (`name`, `pageUrl`, `roles`,
+   `because`, `provenance`, `evidence`) — and verdicts on a lead (`ref`,
+   `ruleId`, `outcome`, `note`, `evidence`). `scope` (url-prefix rules)
+   REPLACES the target's scope and is echoed back — set it from the user's
+   words only. A call the plugin rejects stores nothing: the target keeps the
+   state it had. A claim it cannot apply is rejected on its own and listed
+   under `rejected claims:` in the summary; the rest of the call is stored.
 3. **Orient** — `closegraph_surface_report` (no target lists all targets; with
    target: scope, freshness, method mix, auth-gated endpoints, out-of-scope
    discoveries, unmapped endpoints). Drill with `closegraph_surface_query`. An
