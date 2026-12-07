@@ -73,11 +73,14 @@ export function validateIngest(input: IngestInput): void {
   for (const rule of input.scope ?? []) {
     // credentials in a rule's authority (`scheme://user:pw@host…`) would be stored and echoed
     // with every scope line. Checked before the query/fragment rule, whose message echoes the
-    // rule in full; this one names the rule with the userinfo removed
-    const authority = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/([^/?#]*)/.exec(rule);
+    // rule in full; this one names the rule with the userinfo removed. The rule is tested
+    // trimmed — a leading space must not hide it — and a protocol-relative `//user:pw@host`
+    // is an authority too, with no scheme for the anchor to find
+    const trimmed = rule.trim();
+    const authority = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/([^/?#]*)/.exec(trimmed);
     const at = authority === null ? -1 : authority[1].lastIndexOf("@");
     if (authority !== null && at !== -1) {
-      const scheme = rule.slice(0, rule.indexOf("//")); // "https:"
+      const scheme = trimmed.slice(0, trimmed.indexOf("//")); // "https:" — "" when the rule is protocol-relative
       throw new Error(`scope rule must not carry credentials: ${scheme}//${authority[1].slice(at + 1)}…`);
     }
     if (rule.includes("?") || rule.includes("#")) {

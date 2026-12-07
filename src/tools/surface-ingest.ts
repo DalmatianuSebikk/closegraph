@@ -279,28 +279,35 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
       // existing roles are known — with the message that names them (design §7.2)
 
       let target: string | undefined; // set once the target normalizes — an invalid one has no cache entry to drop
+      let reachedDerive = false; // set just before deriveIngest: from there the store may be touched
       try {
         target = normalizeTarget(input.target); // throws on invalid target
         // the input-shaped gate (duplicate ids, scope rule, header allowlist,
         // role names, ranks, claim shape) runs before any handle exists
         validateIngest(input);
-        // A target not ingested yet gets an empty handle here, cached by get(); the
-        // catch below drops it again, so a rejected batch cannot ghost into list().
+        // A target not ingested yet gets an empty handle here, cached by get(); a
+        // batch deriveIngest then rejects (target mismatch, roles cap), the catch
+        // below drops it again, so it cannot ghost into list().
         // No index is read: the ingest needs none to apply.
         const handle = await surface.get(target);
         // a snapshot written by a newer closegraph is never replaced: refuse
         // before anything is derived, so nothing is applied and nothing saved
         if (handle.readOnly) return { content: NEWER_SNAPSHOT_MESSAGE };
+        reachedDerive = true;
         const result = deriveIngest(handle.store, input, new Date().toISOString());
         await handle.save(); // best-effort; in-memory stays the truth
         return { content: renderSummary(result), metadata: { result } };
       } catch (error) {
-        // invalid target / duplicate ids / target mismatch / roles cap — or a throw
-        // after setScope / nextBatch already ran: nothing is applied, and nothing is
-        // trusted to be. A throw comes before the save, so storage still holds the
-        // last good snapshot: drop the cached handle, and the next read reloads that
-        // instead of a mutated store
-        if (target !== undefined) surface.invalidate(target);
+        // What lands here: the gates before any handle (invalid target, duplicate ids …),
+        // deriveIngest's own (target mismatch, roles cap), or a throw after setScope /
+        // nextBatch already ran — nothing is applied, and nothing is trusted to be. A throw
+        // comes before the save, so storage still holds the last good snapshot. Only a call
+        // that reached deriveIngest drops the cached handle: its store may be mutated, and a
+        // new target's empty handle must not ghost into list() — the next read reloads that
+        // snapshot. A call rejected before it never touched the store: dropping the entry
+        // then would drop another caller's handle or in-flight load (the next get() builds
+        // a second store), and in a storage outage the in-memory-only truth
+        if (target !== undefined && reachedDerive) surface.invalidate(target);
         return { content: `surface ingest: ${error instanceof Error ? error.message : String(error)}` };
       }
     },

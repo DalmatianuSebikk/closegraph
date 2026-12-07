@@ -189,6 +189,8 @@ const MATRIX_CORNER = "Functionality";
 const OUT_OF_SCOPE = " (out of scope)";
 /** An empty picker is a fact about the store, never a silent blank screen. */
 const NO_TARGETS = "no targets recorded yet";
+/** What `t` says on the picker: no target is open, so there is no lead count to print and no inspector to open. */
+const PICKER_TIP_NOTICE = "no tip selected — open a target first";
 /**
  * What every surface tool says about a read-only handle — `NEWER_SNAPSHOT_MESSAGE` in
  * surface-service.ts, copied rather than imported: that module reads snapshots from
@@ -1106,8 +1108,16 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return pick === undefined ? undefined : { prompt: buildTestTipPrompt(tipInput(base, pick.tip, pick.ref)) };
   }
 
-  /** `no tip selected — i inspector · <N> leads`: what `t` says when it found nothing to test — how to pick a tip (the inspector shows a node's), and how many leads are still open to pick from, counted as the banner counts them. */
+  /**
+   * What `t` says when it found nothing to test. On the picker no target is open:
+   * `no tip selected — open a target first` — no lead count (none is known there,
+   * and unknown is never printed as zero) and no inspector key (it opens nothing
+   * there). Inside a target, `no tip selected — i inspector · <N> leads`: how to
+   * pick a tip (the inspector shows a node's), and how many leads are still open
+   * to pick from, counted as the banner counts them.
+   */
   function noTipNotice(): string {
+    if (screen === "targets") return PICKER_TIP_NOTICE;
     return `no tip selected — i inspector · ${count(overview?.leads.filter(isOpenTip).length ?? 0, "lead", "leads")}`;
   }
 
