@@ -2351,6 +2351,37 @@ export function surfaceInspectorClick(m: SurfaceModel, line: NonNullable<Surface
 }
 
 /**
+ * `/surface` without a target in the url, once the picker has loaded: exactly one recorded
+ * target opens at once — a picker of one row is no choice (design §7.9) — and none or
+ * several stay on the picker. (An unreadable index is already the unavailable screen with
+ * no rows: nothing opens.) `true` when it opened one. It is the mount's to call
+ * (`surfaceEnter`): a refresh of the picker, or `esc` back to it, never bounces the
+ * analyst into the target they left.
+ */
+export function surfaceOpenSingleTarget(m: Pick<SurfaceModel, "state" | "dispatch">): boolean {
+  const s = m.state()
+  if (s.screen !== "targets" || s.total !== 1) return false
+  m.dispatch("open")
+  return true
+}
+
+/**
+ * What the `surface` route does when it mounts. A target in the url opens at once (the deep
+ * link). Without one the picker loads — and exactly one recorded target opens in its place
+ * (`surfaceOpenSingleTarget`). Resolves once the loads it started have landed: the route's
+ * repaint hook for every path.
+ */
+export async function surfaceEnter(m: Pick<ReturnType<typeof createSurfaceModel>, "state" | "dispatch" | "openTarget" | "whenSettled">, target: string | undefined): Promise<void> {
+  if (target !== undefined && target !== "") {
+    m.openTarget(target)
+  } else {
+    await m.whenSettled() // the picker's own load, started when the model was made
+    if (!surfaceOpenSingleTarget(m)) return
+  }
+  await m.whenSettled()
+}
+
+/**
  * Where the surface card canvas's window starts (the IDE file view's `anchor`): its first row
  * when the canvas fits the `body` rows, else two rows above the selected card's top border —
  * its title row is the first carrying its ref, since border and arrow cells carry none — and
@@ -2430,10 +2461,10 @@ export function SurfaceRoute(props: { target?: string }) {
   onMount(() => {
     const d = dims()
     model().resize({ width: d.width, height: d.height })
-    // `/surface <target>` opens the target straight away, the picker otherwise. openTarget
-    // starts the load and returns: whenSettled is the repaint hook for either path.
-    if (props.target) model().openTarget(props.target)
-    settle()
+    // `/surface <target>` opens the target straight away, the picker otherwise — and with exactly one
+    // recorded target, that target in its place. surfaceEnter resolves once the loads it started have
+    // landed: the repaint hook for either path.
+    void surfaceEnter(model(), props.target).then(sync, sync)
   })
 
   // terminal resize re-windows the model and may flip the cards layout; nothing is fetched again
