@@ -2344,6 +2344,24 @@ export function surfaceInspectorClick(m: SurfaceModel, line: NonNullable<Surface
 }
 
 /**
+ * The explain pick. The model builds that prompt from the node's detail, and while the menu's
+ * own load is in flight none is on hand yet (`opsPrompt("explain")` is `undefined`): the prompt
+ * is injected once the load has landed — never silently dropped. With the detail on hand it is
+ * injected at once; with no node to explain, never.
+ */
+export function surfaceExplainOrWait(m: Pick<ReturnType<typeof createSurfaceModel>, "opsPrompt" | "whenSettled">, inject: (prompt: string) => void): void {
+  const prompt = m.opsPrompt("explain")
+  if (prompt !== undefined) {
+    inject(prompt)
+    return
+  }
+  void m.whenSettled().then(() => {
+    const landed = m.opsPrompt("explain")
+    if (landed !== undefined) inject(landed)
+  })
+}
+
+/**
  * `/surface` without a target in the url, once the picker has loaded: exactly one recorded
  * target opens at once — a picker of one row is no choice (design §7.9) — and none or
  * several stay on the picker. (An unreadable index is already the unavailable screen with
@@ -2508,13 +2526,17 @@ export function SurfaceRoute(props: { target?: string }) {
     }
   }
 
-  /** A pick in the ops menu: every pick closes the overlay first; the prompt — when there is one — is injected as it stands. */
+  /** A pick in the ops menu: every pick closes the overlay first. Repeater's prompt names the request by ref and is injected as it stands; explain's is built from the node's detail, and waits for it when the menu's own load is still in flight (`surfaceExplainOrWait`). */
   function pickOp(id: SurfaceOp): void {
     const focusLine = surfaceOps(model().state())?.focusLine
     if (model().state().opsOpen === true) act("ops") // the model's toggle: a second `ops` closes the menu
     if (focusLine === undefined) return
     if (id === "custom") {
       void askCustom(focusLine)
+      return
+    }
+    if (id === "explain") {
+      surfaceExplainOrWait(model(), (prompt) => void runAskAgent(context, prompt))
       return
     }
     const prompt = model().opsPrompt(id)
