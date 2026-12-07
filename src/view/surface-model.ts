@@ -22,6 +22,9 @@
  *   `whenSettled()` waits only for the loads that can still land.
  * - The inspector loads lazily: on `open`, and only while it is shown does a moved
  *   selection load — never on an arrow key with the inspector hidden.
+ * - The ops menu loads the focus node's detail when it opens and none is on hand:
+ *   explain is built from it — `undefined` while it loads, never the focus line and
+ *   the ask alone. A hidden inspector stays hidden, and a refresh drops what it held.
  * - A tip's evidence is never padded: neither a lead row nor a detail's tip row carries
  *   the ids a tip rests on, so a test-tip prompt built here cites none.
  * - `t` is verdict-aware. A confirmed lead is never tested again by a key: `t` on one
@@ -661,7 +664,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
         cursor[screen] = from;
         settleCursor(ref);
       }
-      resyncInspector(keep);
+      resyncInspector();
     } catch (err) {
       if (seq !== loadSeq) return;
       failOverview(name, { error: "unavailable", message: messageOf(err) });
@@ -731,10 +734,19 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     if (ref !== undefined && !showsNode(ref)) void track(loadDetail(ref), "detail");
   }
 
-  /** After a landed overview: a shown inspector fetches again the node it shows (a refresh — even one the palette picked, not the selected row), or the selected node when it shows nothing yet. */
-  function resyncInspector(keep: boolean): void {
-    if (!inspectorShown) return;
-    const ref = keep && inspector !== undefined ? inspector.ref : rowRef(selectedItem());
+  /**
+   * After a landed overview: a shown inspector fetches again the node it shows (a
+   * refresh — even one the palette picked, not the selected row), or the selected
+   * node when it shows nothing yet. A hidden one keeps nothing: what it held belongs
+   * to the overview before, and whatever asks next — `i`, or the ops menu for its
+   * prompt — loads the node again.
+   */
+  function resyncInspector(): void {
+    if (!inspectorShown) {
+      inspector = undefined;
+      return;
+    }
+    const ref = inspector !== undefined ? inspector.ref : rowRef(selectedItem());
     if (ref !== undefined) void track(loadDetail(ref), "detail");
   }
 
@@ -857,6 +869,20 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     else panel = "list";
   }
 
+  /**
+   * o — the ops menu opens over the focus node, and its detail is fetched when
+   * none is on hand: the explain prompt is built from the node's facts and tips,
+   * never from the focus line alone. A hidden inspector stays hidden — the load
+   * fills what the panel would draw, and the panel is drawn only while shown. A
+   * shown one that sits on another node (a palette pick under a closed page, then
+   * esc) shows the focus node from then on: it is the node the menu is about.
+   */
+  function openOps(): void {
+    opsOpen = true;
+    const ref = focus()?.ref;
+    if (ref !== undefined && !showsNode(ref)) void track(loadDetail(ref), "detail");
+  }
+
   /** esc: the inspector gives the keys back, a screen falls back to the outline, the outline to the picker. */
   function back(): void {
     if (panel === "inspector") panel = "list";
@@ -920,7 +946,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
         showScreen("matrix");
         break;
       case "ops":
-        opsOpen = true;
+        openOps();
         break;
       case "refresh":
         refresh();
@@ -994,8 +1020,11 @@ export function createSurfaceModel(deps: SurfaceDeps) {
 
   /**
    * Repeater: the node's request by ref, with the observations that carry it. Explain:
-   * the node as its inspector shows it. Each says `… +N more` when the rpc's cap hid
-   * rows, the exact count coming from the detail's totals. `undefined` with no node.
+   * the node as its inspector shows it — `undefined` while the node's detail is in
+   * flight (the menu's own load, or the inspector's): a prompt built before it landed
+   * would carry the focus line and the ask and nothing of the node. Each says
+   * `… +N more` when the rpc's cap hid rows, the exact count coming from the detail's
+   * totals. `undefined` with no node.
    */
   function opsPrompt(op: "repeater" | "explain"): string | undefined {
     const f = focus();
@@ -1009,6 +1038,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
         ...(detail !== undefined ? { evidenceTotal: detail.evidence.total } : {}),
       });
     }
+    if (detail === undefined && inspector?.ref === f.ref && inspector.status === "loading") return undefined;
     const tips =
       detail !== undefined
         ? detail.tips.shown.map((tip) => tipText(tip, tip.onRef, detail.ref))
