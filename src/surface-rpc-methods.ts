@@ -134,7 +134,7 @@ function intendedFields(intent: FunctionalityIntent | undefined, withBecause = f
   };
 }
 
-/** One lead, as the overview lists it: its subject first, then what it is and what to try. */
+/** One lead, as the overview lists it: its subject first, then what it is, what to try — and the verdict posted for it, with the analyst's note when there is one. */
 function leadRow(store: SurfaceStore, tip: Tip): SurfaceLead {
   return {
     ref: leadRef(store, tip),
@@ -145,15 +145,16 @@ function leadRow(store: SurfaceStore, tip: Tip): SurfaceLead {
     try: tip.try,
     ...(tip.cwe === undefined ? {} : { cwe: tip.cwe }),
     ...(tip.verdict === undefined ? {} : { outcome: tip.verdict.outcome }),
+    ...(tip.verdict?.note === undefined ? {} : { note: tip.verdict.note }),
     needsGoAhead: tip.needsGoAhead,
     stateChanging: tip.stateChanging,
   };
 }
 
-/** The same lead inside a detail: `onRef` is its subject, and the analyst's note rides with the verdict. */
+/** The same lead inside a detail: `onRef` is its subject. */
 function tipRow(store: SurfaceStore, tip: Tip): SurfaceTipRow {
   const { ref, ...lead } = leadRow(store, tip);
-  return { ...lead, onRef: ref, ...(tip.verdict?.note === undefined ? {} : { note: tip.verdict.note }) };
+  return { ...lead, onRef: ref };
 }
 
 /**

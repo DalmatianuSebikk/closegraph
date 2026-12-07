@@ -269,6 +269,8 @@ export interface SurfaceLead {
   cwe?: string;
   /** The verdict posted for it; absent while untested. */
   outcome?: SurfaceVerdictOutcome;
+  /** The analyst's note on that verdict: present with `outcome` when one was given. */
+  note?: string;
   /** The technique needs the analyst's explicit go-ahead before anything is sent. */
   needsGoAhead: boolean;
   stateChanging: boolean;

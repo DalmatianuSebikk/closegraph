@@ -24,6 +24,11 @@
  *   selection load — never on an arrow key with the inspector hidden.
  * - A tip's evidence is never padded: neither a lead row nor a detail's tip row carries
  *   the ids a tip rests on, so a test-tip prompt built here cites none.
+ * - `t` is verdict-aware. A confirmed lead is never tested again by a key: `t` on one
+ *   injects nothing and the footer says it was tested. A tip tested without an answer is
+ *   tested again with that verdict in the prompt, and a node is tested by its first tip
+ *   still open — the ten the inspector shows, then its own leads beyond them (`leads` is
+ *   uncapped; in tip order, since the cap keeps the first ten).
  */
 import type {
   SurfaceDetailPayload,
@@ -37,9 +42,10 @@ import type {
   SurfaceTargetRow,
   SurfaceTargetsPayload,
   SurfaceTipRow,
+  SurfaceVerdictOutcome,
   UnavailablePayload,
 } from "../../rpc/index.js";
-import { intendedLine } from "../surface/render.js";
+import { intendedLine, scopeRuleLine } from "../surface/render.js";
 import { buildRepeaterPrompt, buildSurfaceExplainPrompt, buildTestTipPrompt, type TestTipInput } from "./surface-agent.js";
 import { IDE_THEME } from "./ide-theme.js";
 import type { PaletteSearchLike } from "./palette-model.js";
@@ -243,20 +249,34 @@ function scoped(text: string, outOfScope: boolean): { text: string; dim?: boolea
 /** ` [on <ref>]` when a tip or a verdict sits on another node than the one inspected: a functionality rolls up its endpoints', and each says which — the query tool's own convention. Nothing on the node's own. */
 const onSuffix = (onRef: string, inspected: string): string => (onRef === inspected ? "" : ` [on ${onRef}]`);
 
-/** `<marker> <technique> — <why>`, as the inspector and the explain prompt show a tip. */
+/** `<marker> <technique> — <why>`, as the explain prompt shows a tip: what it is and what it rests on. */
 function tipText(tip: Pick<SurfaceTipRow, "marker" | "technique" | "why">, onRef: string, inspected: string): string {
   return `${tip.marker} ${tip.technique} — ${tip.why}${onSuffix(onRef, inspected)}`;
 }
+
+/**
+ * The inspector's tip line: the explain prompt's, ending in the rule a verdict
+ * names — as the report's lead lines do: `t` puts that id in the prompt, and the
+ * line says which it is.
+ */
+function inspectorTipText(tip: SurfaceTipRow, inspected: string): string {
+  return `${tip.marker} ${tip.technique} — ${tip.why}${onSuffix(tip.onRef, inspected)} (${tip.ruleId})`;
+}
+
+/** `tested: <outcome> — <note>`: a stored verdict in the view's words, the note `—` when none was given. */
+const testedText = (outcome: SurfaceVerdictOutcome, note: string | undefined): string => `tested: ${outcome} — ${note ?? "—"}`;
 
 /** One lead or tip row as the prompt's input — the fields the two row kinds share; the subject is passed in, since a lead names it `ref` and a detail's tip `onRef`. */
 function tipInput(base: Pick<TestTipInput, "target" | "scope" | "roles" | "evidence">, tip: SurfaceLead | SurfaceTipRow, ref: string): TestTipInput {
   return {
     ...base,
     ref,
+    ruleId: tip.ruleId,
     technique: tip.technique,
     why: tip.why,
     try: tip.try,
     ...(tip.cwe === undefined ? {} : { cwe: tip.cwe }),
+    ...(tip.outcome === undefined ? {} : { tested: { outcome: tip.outcome, ...(tip.note === undefined ? {} : { note: tip.note }) } }),
     stateChanging: tip.stateChanging,
     needsGoAhead: tip.needsGoAhead,
   };
@@ -368,10 +388,11 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     }
   }
 
-  /** The leads exactly as the payload lists them — tip order, never re-sorted, never capped here (the list windows). */
+  /** The leads exactly as the payload lists them — tip order, never re-sorted, never capped here (the list windows). A tested lead prints its verdict, as the inspector's verdict lines word it. */
   function buildLeads(ov: SurfaceOverviewPayload): void {
     for (const lead of ov.leads) {
-      add({ kind: "lead", ref: lead.ref, lead }, { ref: lead.ref, depth: 0, marker: lead.marker, text: `${lead.ref} — ${lead.technique} (${lead.ruleId})` });
+      const tested = lead.outcome === undefined ? "" : ` [${testedText(lead.outcome, lead.note)}]`;
+      add({ kind: "lead", ref: lead.ref, lead }, { ref: lead.ref, depth: 0, marker: lead.marker, text: `${lead.ref} — ${lead.technique} (${lead.ruleId})${tested}` });
     }
   }
 
@@ -457,11 +478,11 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     if (d.rolesLine !== undefined) lines.push({ text: `roles: ${d.rolesLine}` });
     if (d.intended !== undefined) lines.push({ text: intendedLine(d.intended) });
     lines.push({ text: `tips (${d.tips.total})` });
-    for (const tip of d.tips.shown) lines.push({ text: tipText(tip, tip.onRef, d.ref), ref: tip.onRef });
+    for (const tip of d.tips.shown) lines.push({ text: inspectorTipText(tip, d.ref), ref: tip.onRef });
     const hiddenTips = d.tips.total - d.tips.shown.length;
     if (hiddenTips > 0) lines.push({ text: `  … +${hiddenTips} more`, dim: true });
     for (const verdict of d.verdicts) {
-      lines.push({ text: `tested: ${verdict.outcome} — ${verdict.note ?? "—"}${onSuffix(verdict.onRef, d.ref)}`, ref: verdict.onRef });
+      lines.push({ text: `${testedText(verdict.outcome, verdict.note)}${onSuffix(verdict.onRef, d.ref)}`, ref: verdict.onRef });
     }
     lines.push({ text: `evidence (${d.evidence.total})` });
     const ids = d.evidence.ids.slice(0, EVIDENCE_SHOWN);
@@ -910,10 +931,15 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       case "back":
         back();
         break;
+      case "testTip": {
+        // the route injects testTipPrompt(); why a `t` has nothing to inject is this key's own footer line
+        const pick = testPick();
+        if (pick !== undefined && "notice" in pick) notice = pick.notice;
+        break;
+      }
       case "palette":
-      case "testTip":
       case "quit":
-        break; // the route acts on these itself: the palette model, testTipPrompt(), quitDestination()
+        break; // the route acts on these itself: the palette model, quitDestination()
     }
   }
 
@@ -927,16 +953,43 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return { ref, ...(detail !== undefined ? { detail } : {}), ...(picked !== undefined && picked.ref === ref ? { lead: picked } : {}) };
   }
 
-  /** The prompt of the selected lead, or of the node's first tip still open (untested, or tested without an answer). `undefined` when there is nothing to test — and an out-of-scope node is never a test, whatever its payload says. */
-  function testTipPrompt(): string | undefined {
+  /** What `t` finds: the prompt to inject, or the footer line that says why there is none. */
+  type TestPick = { prompt: string } | { notice: string };
+
+  /**
+   * The pick of `t`. A lead the analyst selected is the pick — tested as it stands,
+   * unless it is confirmed: a finding is never tested again by a key, and `t` only
+   * says it was tested. Any other node is tested by its first tip still open
+   * (untested, or tested without an answer): those the inspector shows, then the
+   * node's own leads its cap left out — `overview.leads` is uncapped, and they
+   * follow the shown ones in tip order. `undefined` when there is nothing to test
+   * with no detail on hand — and an out-of-scope node is never a test, whatever its
+   * payload says.
+   */
+  function testPick(): TestPick | undefined {
     const f = focus();
     if (overview === undefined || f === undefined || f.detail?.outOfScope === true) return undefined;
-    // a lead row and a detail's tip row carry no observation ids, and a tip's evidence is never padded with its node's: the prompt cites none
-    const base = { target: overview.target, scope: overview.scope, roles: overview.roles.map((role) => role.name), evidence: [] };
-    if (f.lead !== undefined) return buildTestTipPrompt(tipInput(base, f.lead, f.lead.ref));
-    const tip = f.detail?.tips.shown.find(isOpenTip);
-    if (f.detail === undefined || tip === undefined) return undefined;
-    return buildTestTipPrompt(tipInput(base, tip, tip.onRef)); // the tip's own node — the endpoint, never a functionality that rolls it up
+    // a lead row and a detail's tip row carry no observation ids, and a tip's evidence is never padded with its node's: the prompt cites none.
+    // Its scope rules are render.ts's scope lines: a rule nothing can match reaches the agent flagged, verbatim.
+    const base = { target: overview.target, scope: overview.scope.map(scopeRuleLine), roles: overview.roles.map((role) => role.name), evidence: [] };
+    if (f.lead !== undefined) {
+      const lead = f.lead;
+      return lead.outcome === "confirmed" ? { notice: testedText(lead.outcome, lead.note) } : { prompt: buildTestTipPrompt(tipInput(base, lead, lead.ref)) };
+    }
+    if (f.detail === undefined) return undefined;
+    // a candidate and its subject: a detail's tip names it `onRef`, a lead `ref`
+    const shown: { tip: SurfaceLead | SurfaceTipRow; ref: string }[] = f.detail.tips.shown.map((tip) => ({ tip, ref: tip.onRef }));
+    const shownRules = new Set(shown.filter((entry) => entry.ref === f.ref).map((entry) => entry.tip.ruleId));
+    const beyond = overview.leads.filter((lead) => lead.ref === f.ref && !shownRules.has(lead.ruleId)).map((tip) => ({ tip, ref: tip.ref }));
+    const pick = [...shown, ...beyond].find(({ tip }) => isOpenTip(tip));
+    // the tip's own node — the endpoint, never a functionality that rolls it up
+    return pick === undefined ? undefined : { prompt: buildTestTipPrompt(tipInput(base, pick.tip, pick.ref)) };
+  }
+
+  /** The prompt `t` injects — `undefined` when there is none; `dispatch("testTip")` put a confirmed lead's reason in the footer. */
+  function testTipPrompt(): string | undefined {
+    const pick = testPick();
+    return pick !== undefined && "prompt" in pick ? pick.prompt : undefined;
   }
 
   /**

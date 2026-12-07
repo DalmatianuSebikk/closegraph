@@ -11,12 +11,17 @@
  *   its rules ride inside the prompt itself, so the agent reads them verbatim.
  * - An absent field is simply not mentioned: no `CWE:`, `Evidence:` or
  *   `Known roles:` line without a value, never an invented one.
+ * - A tip tested before without an answer says so (`Tested before:`): the
+ *   agent tests it again knowing what was already tried. A confirmed tip is
+ *   never tested again — the model answers `t` on one with a footer line, not
+ *   with a prompt.
  * - A cap is never silent: when the input carries the exact total a list was cut
  *   from, the prompt says how many were left out (`… +N more`).
  * - No scope rules is a fact the agent must act on, not a gap to gloss over: an
  *   empty scope means "everything" to the plugin, but not to a test — so the
  *   prompt says so and sends the agent to the analyst before anything is sent.
  */
+import type { VerdictOutcome } from "../surface/types.js";
 
 /**
  * The endpoint's method is POST/PUT/PATCH/DELETE, any case (design §7.10) — the
@@ -45,11 +50,19 @@ export interface TestTipInput {
   scope: string[];
   /** The lead's subject — for a role gap, the endpoint that was reached, never the functionality that rolls it up. */
   ref: string;
+  /** The rule that fired the tip: with `ref`, the two a verdict names (`claims.verdicts`: `{ ref, ruleId, outcome }`). */
+  ruleId: string;
   technique: string;
   why: string;
   try: string;
   /** Omitted when the rule names none — never invented. */
   cwe?: string;
+  /**
+   * The verdict stored for the tip when it was tested before without an answer
+   * (`inconclusive` or `not-exploitable`). Absent on an untested tip; a
+   * confirmed one never reaches a prompt.
+   */
+  tested?: { outcome: VerdictOutcome; note?: string };
   /** The subject's method is POST/PUT/PATCH/DELETE (`isStateChanging`); a functionality's when any endpoint it calls is. */
   stateChanging: boolean;
   /** The SSRF and race techniques: nothing is sent before the analyst's explicit go-ahead. */
@@ -69,10 +82,13 @@ export function buildTestTipPrompt(input: TestTipInput): string {
     "Test one tip",
     `Target: ${input.target}`,
     `Subject: ${input.ref}`,
+    `Rule: ${input.ruleId}`,
     `Tip: ${input.technique} — ${input.why}`,
     `Try: ${input.try}`,
   ];
   if (input.cwe !== undefined) lines.push(`CWE: ${input.cwe}`);
+  // the note is `—` when the verdict was posted without one: nothing recorded, said so
+  if (input.tested !== undefined) lines.push(`Tested before: ${input.tested.outcome} — ${input.tested.note ?? "—"}`);
   if (input.evidence.length > 0) lines.push(`Evidence: ${input.evidence.join(", ")}`);
   if (input.roles.length > 0) lines.push(`Known roles: ${input.roles.join(", ")}`);
   lines.push(
