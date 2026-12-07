@@ -376,6 +376,8 @@ export function createSurfaceRpcHandlers(surface: SurfaceService): {
             confirmed: tested.confirmed,
             notExploitable: tested["not-exploitable"],
             inconclusive: tested.inconclusive,
+            // exactly the report tool's number (the shared counts): an endpoint two pages' functionalities call is mapped once
+            unmappedEndpoints: c.unmappedEndpoints,
           },
           roles: capability.roles.map(({ name, rank, origin }) => ({ name, ...(rank === undefined ? {} : { rank }), origin })),
           pages,

@@ -32,10 +32,14 @@
  * - A tip's evidence is never padded: neither a lead row nor a detail's tip row carries
  *   the ids a tip rests on, so a test-tip prompt built here cites none.
  * - `t` is verdict-aware. A confirmed lead is never tested again by a key: `t` on one
- *   injects nothing and the footer says it was tested. A tip tested without an answer is
- *   tested again with that verdict in the prompt, and a node is tested by its first tip
- *   still open — the ten the inspector shows, then its own leads beyond them (`leads` is
- *   uncapped; in tip order, since the cap keeps the first ten).
+ *   injects nothing and the footer says it was tested; with nothing else to test it says
+ *   how to pick a tip and how many leads are still open. A tip tested without an answer
+ *   is tested again with that verdict in the prompt, and a node is tested by its first
+ *   tip still open — the ten the inspector shows, then its own leads beyond them (`leads`
+ *   is uncapped; in tip order, since the cap keeps the first ten).
+ * - The list's own keys (`h`, `l`, `space`, `1`–`3`) act only while the list owns the
+ *   keys. The banner's leads are the open ones (a confirmed lead is a finding), and the
+ *   outline closes with the endpoints no functionality calls — the rpc's exact count.
  */
 import type {
   SurfaceDetailPayload,
@@ -215,6 +219,8 @@ const HELP: { title: string; lines: string[] } = {
 type Item =
   | { kind: "target"; target: string }
   | { kind: "header" }
+  /** The outline's last row: how many endpoints no functionality calls — a count, not a node. The cursor may rest on it; nothing opens or expands. */
+  | { kind: "count" }
   | { kind: "page"; ref: string }
   | { kind: "functionality"; ref: string; pageRef: string }
   | { kind: "endpoint"; ref: string; pageRef: string }
@@ -251,9 +257,9 @@ interface Flight {
   detail: number;
 }
 
-/** The ref a row opens with `surfaceDetail` — absent for a target row and the matrix header, which are no node. */
+/** The ref a row opens with `surfaceDetail` — absent for a target row, the matrix header and the outline's count row, which are no node. */
 function rowRef(item: Item | undefined): string | undefined {
-  if (item === undefined || item.kind === "target" || item.kind === "header") return undefined;
+  if (item === undefined || item.kind === "target" || item.kind === "header" || item.kind === "count") return undefined;
   return item.ref;
 }
 
@@ -320,6 +326,12 @@ function messageOf(err: unknown): string {
 function isOpenTip(tip: Pick<SurfaceTipRow, "outcome">): boolean {
   return tip.outcome === undefined || tip.outcome === "inconclusive";
 }
+
+/** `<n> <noun>` with the noun in its singular exactly when there is one: `1 lead` · `2 leads` · `0 leads` (a known zero keeps the plural). */
+const count = (n: number, singular: string, plural: string): string => `${n} ${n === 1 ? singular : plural}`;
+
+/** The keys that act on the list — its tree and its screens. While the inspector owns the keys they change nothing: the analyst is not looking at the list. */
+const LIST_KEYS: readonly SurfaceAction[] = ["left", "right", "expand", "screenOutline", "screenLeads", "screenMatrix"];
 
 /**
  * One inspector line soft-wrapped to the panel's text width, in terminal columns: as
@@ -406,13 +418,19 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     rows.push(row);
   }
 
-  /** `<target> — <endpoints> endpoints, <functionalities> functionalities, <pages> pages, last ingest <time | never>`; a read-only target's zeros are not real, so it says so. */
+  /** `<target> — <endpoints> endpoints, <functionalities> functionalities, <pages> pages, last ingest <time | never>`; a read-only target's zeros and its time are not known to this version, so it says so. */
   function targetText(t: SurfaceTargetRow): string {
-    const readOnly = t.readOnly === true ? " (read-only)" : "";
-    return `${t.target} — ${t.endpoints} endpoints, ${t.functionalities} functionalities, ${t.pages} pages, last ingest ${t.lastIngest ?? "never"}${readOnly}`;
+    // a read-only target's last ingest belongs to a snapshot this version cannot read: unknown — `never` would claim its data is not there
+    const ingest = t.readOnly === true ? "last ingest unknown (read-only)" : `last ingest ${t.lastIngest ?? "never"}`;
+    return `${t.target} — ${t.endpoints} endpoints, ${t.functionalities} functionalities, ${t.pages} pages, ${ingest}`;
   }
 
-  /** The outline: each page row, then its functionalities in the overview's order, then — once the page is open and the functionality unfolded — the endpoints the page payload lists under it. */
+  /**
+   * The outline: each page row, then its functionalities in the overview's order, then — once
+   * the page is open and the functionality unfolded — the endpoints the page payload lists
+   * under it; and last, when there are any, the endpoints no functionality calls, which sit
+   * under no page's rows.
+   */
   function buildOutline(ov: SurfaceOverviewPayload): void {
     const byPage = new Map<string, SurfaceFunctionalityRow[]>();
     for (const fn of ov.functionalities) {
@@ -452,6 +470,9 @@ export function createSurfaceModel(deps: SurfaceDeps) {
         }
       }
     }
+    // the endpoints no functionality calls are on none of the rows above: the rpc's exact count closes the outline — a known zero prints no line
+    const unmapped = ov.counts.unmappedEndpoints;
+    if (unmapped > 0) add({ kind: "count" }, { text: `+${count(unmapped, "endpoint", "endpoints")} no functionality calls`, depth: 0, dim: true });
   }
 
   /** The leads exactly as the payload lists them — tip order, never re-sorted, never capped here (the list windows). A row says what testing it asks of the analyst — a state-changing request, a technique that needs a go-ahead — and prints a verdict, as the inspector's verdict lines word it. The marker stays the row's own: the list draws it in its 4-wide column. */
@@ -548,7 +569,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       for (const wire of d.wiredTo) lines.push({ text: wire.name, ref: wire.ref, jump: true });
     }
     if (d.rolesLine !== undefined) lines.push({ text: `roles: ${d.rolesLine}` });
-    if (d.intended !== undefined) lines.push({ text: intendedLine(d.intended) });
+    // a functionality's access claim is said even when there is none — the tool's own line for it (who may use it is a fact, also when nobody has claimed)
+    if (d.kind === "Functionality") lines.push({ text: intendedLine(d.intended) });
     lines.push({ text: `tips (${d.tips.total})` });
     for (const tip of d.tips.shown) lines.push({ text: inspectorTipText(tip, d.ref), ref: tip.onRef });
     const hiddenTips = d.tips.total - d.tips.shown.length;
@@ -598,11 +620,11 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return screen === "outline" ? `closegraph · ${target}` : `closegraph · ${target} · ${screen}`;
   }
 
-  /** The header's counts line, the same on a target's three screens. */
+  /** The header's counts line, the same on a target's three screens. Its leads are the ones still open (untested, or tested without an answer): a confirmed one is a finding, not a lead to test — the rpc's own `openLeads` still counts those. */
   function bannerText(): string {
     if (overview === undefined) return "";
     const c = overview.counts;
-    return `${c.roles} roles · ${c.functionalities} functionalities · ${c.endpoints} endpoints · ${c.openLeads} open leads`;
+    return `${count(c.roles, "role", "roles")} · ${count(c.functionalities, "functionality", "functionalities")} · ${count(c.endpoints, "endpoint", "endpoints")} · ${count(overview.leads.filter(isOpenTip).length, "open lead", "open leads")}`;
   }
 
   /** Counts a load as in flight until it settles. The loads never reject, so this has no failure path. */
@@ -970,7 +992,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   /**
    * One key's worth of state change. `arg` is the ref a palette pick hands `open`.
    * An overlay (help, the ops menu) owns the keys while it is open. A miss from an
-   * earlier action stays in `notice` until the next key.
+   * earlier action stays in `notice` until the next key. The list's own keys
+   * (`LIST_KEYS`) act only while the list owns the keys.
    */
   function dispatch(action: SurfaceAction, arg?: string): void {
     // an overlay owns the keys while it is open: nothing reaches the screen beneath it
@@ -983,6 +1006,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       return;
     }
     notice = undefined;
+    // the list's keys act on the list only while the list owns the keys
+    if (panel !== "list" && LIST_KEYS.includes(action)) return;
     switch (action) {
       case "up":
       case "down":
@@ -1029,9 +1054,10 @@ export function createSurfaceModel(deps: SurfaceDeps) {
         back();
         break;
       case "testTip": {
-        // the route injects testTipPrompt(); why a `t` has nothing to inject is this key's own footer line
+        // the route injects testTipPrompt(); the footer says why a `t` has nothing to inject — a confirmed lead says it was tested, no pick says how to get one
         const pick = testPick();
-        if (pick !== undefined && "notice" in pick) notice = pick.notice;
+        if (pick === undefined) notice = noTipNotice();
+        else if ("notice" in pick) notice = pick.notice;
         break;
       }
       case "palette":
@@ -1080,7 +1106,12 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return pick === undefined ? undefined : { prompt: buildTestTipPrompt(tipInput(base, pick.tip, pick.ref)) };
   }
 
-  /** The prompt `t` injects — `undefined` when there is none; `dispatch("testTip")` put a confirmed lead's reason in the footer. */
+  /** `no tip selected — i inspector · <N> leads`: what `t` says when it found nothing to test — how to pick a tip (the inspector shows a node's), and how many leads are still open to pick from, counted as the banner counts them. */
+  function noTipNotice(): string {
+    return `no tip selected — i inspector · ${count(overview?.leads.filter(isOpenTip).length ?? 0, "lead", "leads")}`;
+  }
+
+  /** The prompt `t` injects — `undefined` when there is none; `dispatch("testTip")` put the reason in the footer. */
   function testTipPrompt(): string | undefined {
     const pick = testPick();
     return pick !== undefined && "prompt" in pick ? pick.prompt : undefined;

@@ -213,6 +213,8 @@ export interface SurfaceOverviewCounts {
   confirmed: number;
   notExploitable: number;
   inconclusive: number;
+  /** The endpoints no functionality calls — observed surface attached to nothing. The outline lists endpoints under their functionalities, so it says how many it cannot show. */
+  unmappedEndpoints: number;
 }
 
 export interface SurfaceRole {

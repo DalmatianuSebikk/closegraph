@@ -120,9 +120,10 @@ const wiredLine = (names: readonly string[]): string => `wired to › ${names.jo
 /**
  * The page payload as cards and wires, in the payload's order: a functionality card,
  * then the endpoint cards under it. A functionality's first line is why its access is
- * restricted when its claim says why, else its description, else nothing; its second is
- * its wires' line. An endpoint's lines are its param chips (`sort (query)` — `no params`
- * is said, never left blank) and the roles line as the rpc rendered it.
+ * restricted when its claim says why, else its description, else `—` (nothing recorded
+ * is said so — never a blank line); its second is its wires' line. An endpoint's lines
+ * are its chips — the params (`sort (query)` — `no params` is said, never left blank)
+ * and `[auth]` when it requires auth — and the roles line as the rpc rendered it.
  */
 export function cardsForPage(page: SurfacePagePayload): { cards: SurfaceCardInput[]; wires: SurfaceWire[] } {
   const cards: SurfaceCardInput[] = [];
@@ -132,7 +133,7 @@ export function cardsForPage(page: SurfacePagePayload): { cards: SurfaceCardInpu
     cards.push({
       ref: fn.ref,
       title: fn.name,
-      lines: [fn.intendedBecause || fn.description || "", names.length > 0 ? wiredLine(names) : ""],
+      lines: [fn.intendedBecause || fn.description || "—", names.length > 0 ? wiredLine(names) : ""],
       marker: fn.marker,
       dim: fn.outOfScope,
       column: 0,
