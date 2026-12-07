@@ -258,12 +258,13 @@ function tipText(tip: Pick<SurfaceTipRow, "marker" | "technique" | "why">, onRef
 }
 
 /**
- * The inspector's tip line: the explain prompt's, ending in the rule a verdict
- * names — as the report's lead lines do: `t` puts that id in the prompt, and the
- * line says which it is.
+ * The inspector's tip line: the explain prompt's, then what to attempt and its CWE
+ * (the query tool's own line), ending in the rule a verdict names — as the report's
+ * lead lines do: `t` puts that id in the prompt, and the line says which it is.
  */
 function inspectorTipText(tip: SurfaceTipRow, inspected: string): string {
-  return `${tip.marker} ${tip.technique} — ${tip.why}${onSuffix(tip.onRef, inspected)} (${tip.ruleId})`;
+  const cwe = tip.cwe === undefined ? "" : ` (${tip.cwe})`;
+  return `${tip.marker} ${tip.technique} — ${tip.why} → ${tip.try}${cwe}${onSuffix(tip.onRef, inspected)} (${tip.ruleId})`;
 }
 
 /** `tested: <outcome> — <note>`: a stored verdict in the view's words, the note `—` when none was given. */
@@ -395,11 +396,12 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     }
   }
 
-  /** The leads exactly as the payload lists them — tip order, never re-sorted, never capped here (the list windows). A tested lead prints its verdict, as the inspector's verdict lines word it. */
+  /** The leads exactly as the payload lists them — tip order, never re-sorted, never capped here (the list windows). A row says what testing it asks of the analyst — a state-changing request, a technique that needs a go-ahead — and prints a verdict, as the inspector's verdict lines word it. The marker stays the row's own: the list draws it in its 4-wide column. */
   function buildLeads(ov: SurfaceOverviewPayload): void {
     for (const lead of ov.leads) {
+      const flags = `${lead.stateChanging ? " (state-changing)" : ""}${lead.needsGoAhead ? " (needs go-ahead)" : ""}`;
       const tested = lead.outcome === undefined ? "" : ` [${testedText(lead.outcome, lead.note)}]`;
-      add({ kind: "lead", ref: lead.ref, lead }, { ref: lead.ref, depth: 0, marker: lead.marker, text: `${lead.ref} — ${lead.technique} (${lead.ruleId})${tested}` });
+      add({ kind: "lead", ref: lead.ref, lead }, { ref: lead.ref, depth: 0, marker: lead.marker, text: `${lead.ref} — ${lead.technique} (${lead.ruleId})${flags}${tested}` });
     }
   }
 
