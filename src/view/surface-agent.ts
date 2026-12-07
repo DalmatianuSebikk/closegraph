@@ -116,9 +116,10 @@ export interface RepeaterInput {
 /**
  * `… +N more` when a cap hid `total − shown` items (the rpc lists at most ten); nothing
  * when the total is absent or nothing is hidden — a cap is never silent, and a remainder
- * of zero is never printed.
+ * of zero is never printed. The one arithmetic behind every `… +N more` of the surface:
+ * the prompts here, and the route's palette overlay.
  */
-const remainder = (total: number | undefined, shown: number, of = ""): string[] => {
+export const remainder = (total: number | undefined, shown: number, of = ""): string[] => {
   const hidden = (total ?? shown) - shown;
   return hidden > 0 ? [`… +${hidden} more${of}`] : [];
 };

@@ -134,8 +134,12 @@ export interface SurfaceState {
   /** The panel that owns the keys. */
   panel: "list" | "inspector";
   panelIndex: 0 | 1;
-  /** All the inspector's lines, each soft-wrapped to the panel's text width (a continuation carries its line's `ref`); the route shows `lines.slice(scroll, scroll + height)`. */
-  inspector?: { title: string; lines: { text: string; ref?: string; dim?: boolean }[]; scroll: number; height: number };
+  /**
+   * All the inspector's lines, each soft-wrapped to the panel's text width (a continuation carries its line's `ref`);
+   * the route shows `lines.slice(scroll, scroll + height)`. A line's `ref` is the node it opens — except one whose
+   * `jump` is set: a wire, whose ref is another row of the outline, to jump to.
+   */
+  inspector?: { title: string; lines: { text: string; ref?: string; dim?: boolean; jump?: true }[]; scroll: number; height: number };
   /**
    * The ref of the node whose detail the inspector shows — present exactly when `inspector`
    * is, from its `loading…` line on through an error line. It is what the agent prompts are
@@ -229,7 +233,7 @@ type InspectorData =
   | { ref: string; status: "error"; message: string }
   | { ref: string; status: "ready"; payload: SurfaceDetailPayload };
 
-type InspectorLine = { text: string; ref?: string; dim?: boolean };
+type InspectorLine = { text: string; ref?: string; dim?: boolean; jump?: true };
 
 /** What the agent prompts are about: a node by ref, with its detail when loaded and its lead when the analyst picked one. */
 interface Focus {
@@ -310,8 +314,8 @@ function refMiss(ref: string, miss: SurfaceNotFoundPayload): string {
   return miss.ambiguous.length > 0 ? `ambiguous: ${ref} — did you mean ${miss.ambiguous.join(", ")}` : `not found: ${ref}`;
 }
 
-/** A target the overview rpc does not know — it names the targets that do exist. */
-function targetMiss(target: string, miss: SurfaceNotFoundPayload): string {
+/** A target the overview rpc does not know — it names the targets that do exist. The route's palette bridge words its miss the same way (one sentence for one fact). */
+export function targetMiss(target: string, miss: SurfaceNotFoundPayload): string {
   return miss.suggestions.length > 0 ? `unknown target: ${target} — targets: ${miss.suggestions.join(", ")}` : `unknown target: ${target}`;
 }
 
@@ -545,10 +549,10 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   /** The inspector, in reading order: the node's facts, its wiring (a functionality's), who reached it, its access claim, its tips with the exact remainder counted, the verdicts, the evidence likewise, and the scope flag. */
   function detailLines(d: SurfaceDetailPayload): InspectorLine[] {
     const lines: InspectorLine[] = d.facts.map((text) => ({ text }));
-    // one line per wire, each carrying its ref: the outline's row of that functionality is a jump away
+    // one line per wire, each carrying its ref — a row of the outline, so the line says `jump`: the route lands the selection on it instead of opening a node
     if (d.wiredTo !== undefined) {
       lines.push({ text: `wired to (${d.wiredTo.length})` });
-      for (const wire of d.wiredTo) lines.push({ text: wire.name, ref: wire.ref });
+      for (const wire of d.wiredTo) lines.push({ text: wire.name, ref: wire.ref, jump: true });
     }
     if (d.rolesLine !== undefined) lines.push({ text: `roles: ${d.rolesLine}` });
     if (d.intended !== undefined) lines.push({ text: intendedLine(d.intended) });

@@ -32,7 +32,16 @@ import type { EntryFileViewState, EntryRow, FileListState } from "../src/view/id
 import { reconcileWires } from "../src/view/ide-entry-model.js"
 import { cardsForPage, surfaceLayout } from "../src/view/surface-layout.js"
 import { clipColumns, columnWidthOf } from "../src/view/text-width.js"
-import { createSurfaceModel, markerColor, SURFACE_KEYMAP, type SurfaceAction, type SurfaceRow, type SurfaceState } from "../src/view/surface-model.js"
+import {
+  createSurfaceModel,
+  markerColor,
+  SURFACE_KEYMAP,
+  targetMiss,
+  type SurfaceAction,
+  type SurfaceRow,
+  type SurfaceState,
+} from "../src/view/surface-model.js"
+import { remainder } from "../src/view/surface-agent.js"
 import { parseEndpointRef } from "../src/surface/types.js"
 import type {
   FilesPayload,
@@ -252,7 +261,15 @@ export function surfaceDetailViaRpc(
   }
 }
 
-/** The surface palette as the shared palette model reads a search: the matches as `PaletteSearchLike` (its exact `total` has no place there), a miss as an empty match list — only an unavailable answer is a failure. */
+/**
+ * The surface palette as the shared palette model reads a search: the matches as
+ * `PaletteSearchLike`, with the rpc's exact `total` — the model shows the rows it is
+ * given and keeps no total, so the route reads it off the answer for the overlay's
+ * `… +N more` (createPaletteTotalTracker). An unknown target is the model's error, worded
+ * as the surface model words a miss: said, never an empty match list. An unavailable
+ * answer is kept as it came; only a call the bridge itself throws turns into
+ * `unavailable(err)`.
+ */
 export function surfacePaletteViaRpc(client: Client, target: string): (query: string, limit: number) => Promise<PaletteSearchLike> {
   return async (query: string, limit: number) => {
     try {
@@ -261,8 +278,8 @@ export function surfacePaletteViaRpc(client: Client, target: string): (query: st
         query,
         limit,
       })
-      if ("error" in payload) return payload.error === "unavailable" ? payload : { matches: [], source: "built" }
-      return { matches: payload.matches, source: "built" }
+      if ("error" in payload) return payload.error === "unavailable" ? payload : { error: "unavailable", message: targetMiss(target, payload) }
+      return { matches: payload.matches, source: "built", total: payload.total }
     } catch (err) {
       return unavailable(err)
     }
@@ -2289,6 +2306,51 @@ export function surfaceToggleInspector(m: SurfaceModel): void {
 }
 
 /**
+ * The total behind the shared palette's rows, for an overlay that discloses the rpc's cap.
+ * The palette model shows the rows it was given and keeps no total; this reads it off the
+ * answers as they land — under the model's own rule, kept in step with it: every search the
+ * model starts is one call of the tracked function, in the same order, so "the last search
+ * started" is the same one for both, and only that answer's total is kept. (An older answer
+ * that lands late belongs to a search a newer keystroke already won.) A failed search clears
+ * it: no remainder is printed under an error banner.
+ */
+export function createPaletteTotalTracker(): {
+  track(search: (prefix: string, limit: number) => Promise<PaletteSearchLike>): (prefix: string, limit: number) => Promise<PaletteSearchLike>
+  total(): number | undefined
+} {
+  let started = 0
+  let applied: number | undefined
+  return {
+    track(search: (prefix: string, limit: number) => Promise<PaletteSearchLike>) {
+      return async (prefix: string, limit: number): Promise<PaletteSearchLike> => {
+        const seq = ++started
+        try {
+          const answer = await search(prefix, limit)
+          if (seq === started) applied = "error" in answer ? undefined : answer.total
+          return answer
+        } catch (err) {
+          if (seq === started) applied = undefined
+          throw err
+        }
+      }
+    },
+    total: () => applied,
+  }
+}
+
+/**
+ * A click on an inspector line. A line that carries a `ref` opens that node in the
+ * inspector — except a wire, which the model marks `jump`: its ref is another row of the
+ * OUTLINE, and the jump lands the selection there, as a palette pick does
+ * (`surfaceFocusOrOpen`). A line without a ref does nothing.
+ */
+export function surfaceInspectorClick(m: SurfaceModel, line: NonNullable<SurfaceState["inspector"]>["lines"][number]): void {
+  if (line.ref === undefined) return
+  if (line.jump === true) surfaceFocusOrOpen(m, line.ref)
+  else m.dispatch("open", line.ref)
+}
+
+/**
  * Where the surface card canvas's window starts (the IDE file view's `anchor`): its first row
  * when the canvas fits the `body` rows, else two rows above the selected card's top border —
  * its title row is the first carrying its ref, since border and arrow cells carry none — and
@@ -2339,9 +2401,11 @@ export function SurfaceRoute(props: { target?: string }) {
   )
   const [state, setState] = createSignal<SurfaceState>(model().state())
   // the shared palette model searches through the bridge for whichever target is open (its
-  // search has no target to pass) — and opens only once one is
+  // search has no target to pass) — and opens only once one is. The rpc's exact total is read
+  // off the answers as they land: the model keeps none, and the overlay discloses the cap.
+  const paletteTotal = createPaletteTotalTracker()
   const palette = createPaletteModel({
-    search: (prefix, limit) => surfacePaletteViaRpc(client, model().state().target ?? "")(prefix, limit),
+    search: paletteTotal.track((prefix, limit) => surfacePaletteViaRpc(client, model().state().target ?? "")(prefix, limit)),
   })
   const [paletteState, setPaletteState] = createSignal<PaletteState>(palette.state())
   // true while the host's dialog takes a custom ask: nothing beneath acts on what is typed into it
@@ -2561,6 +2625,7 @@ export function SurfaceRoute(props: { target?: string }) {
     </box>
   )
 
+  /** The jump-to-node overlay: the shared palette model's rows, the banner it raised (an rpc failure, or a target it does not know — said, never an empty list), and the exact remainder of the rpc's cap. */
   const PaletteOverlay = () => (
     <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
       <text width="100%" height={1} flexShrink={0} fg="cyan">
@@ -2590,6 +2655,11 @@ export function SurfaceRoute(props: { target?: string }) {
             </text>
           </box>
         ))}
+        {(() => {
+          // the cap the rpc applied, with its exact total — never a silently short list
+          const more = remainder(paletteTotal.total(), paletteState().rows.length)[0]
+          return more === undefined ? [] : <text width="100%" height={1} flexShrink={0} fg={IDE_THEME.textMuted}>{more}</text>
+        })()}
       </box>
       <text width="100%" height={1} flexShrink={0} fg="gray">
         {"type to filter · ↑/↓ move · enter jump · esc or ctrl-c close"}
@@ -2677,7 +2747,7 @@ export function SurfaceRoute(props: { target?: string }) {
                 height={1}
                 flexShrink={0}
                 fg={line.dim === true ? IDE_THEME.textMuted : undefined}
-                onMouseDown={line.ref !== undefined ? () => act("open", line.ref!) : undefined}
+                onMouseDown={line.ref !== undefined ? () => surfaceInspectorClick(model(), line) : undefined}
               >
                 {line.text === "" ? " " : line.text}
               </text>

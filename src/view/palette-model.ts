@@ -29,10 +29,12 @@ export interface PaletteState {
  * A search result shaped like the graph palette's, from another index: the
  * surface palette (surfacePalette rpc) lists matches with a `kind` too, and
  * has no staleness to report — its source is always the live store. Structural,
- * so the model serves both without importing the surface contract.
+ * so the model serves both without importing the surface contract. `total` is the
+ * exact count `matches` were capped from: the model keeps no track of it (it shows
+ * the rows it was given); an overlay that discloses the cap reads it off the answer.
  */
 export type PaletteSearchLike =
-  | { matches: readonly { ref: string; kind: string }[]; staleness?: "fresh" | "unknown"; source?: "built" | "snapshot" }
+  | { matches: readonly { ref: string; kind: string }[]; staleness?: "fresh" | "unknown"; source?: "built" | "snapshot"; total?: number }
   | { error: "unavailable"; message: string };
 
 export const PALETTE_ACTIONS = ["up", "down", "select", "backspace", "close"] as const;

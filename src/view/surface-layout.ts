@@ -97,6 +97,17 @@ const INNER_W = SURFACE_CARD_W - 4;
 /** The marker column before a title — `!!!` and a space; the query tool's width. */
 const MARKER_W = 4;
 const NO_PARAMS = "no params";
+/** The chip of an endpoint that requires auth, after its param chips: what the analyst must bring before the request is answered. */
+const AUTH_CHIP = "[auth]";
+
+/**
+ * An endpoint card's first line — its chips: the params (`sort (query)` — `no params` is
+ * said, never left blank), then `[auth]` when the endpoint requires auth.
+ */
+const endpointChips = (endpoint: SurfacePagePayload["functionalities"][number]["endpoints"][number]): string => {
+  const params = endpoint.params.length > 0 ? endpoint.params.map((param) => `${param.name} (${param.location})`).join(", ") : NO_PARAMS;
+  return endpoint.requiresAuth ? `${params} · ${AUTH_CHIP}` : params;
+};
 
 /** Truncate with an ellipsis or pad to exactly `width` — ide-layout's `fit`, which is private there. */
 function fit(text: string, width: number): string {
@@ -133,7 +144,7 @@ export function cardsForPage(page: SurfacePagePayload): { cards: SurfaceCardInpu
       cards.push({
         ref: endpoint.ref,
         title: `${endpoint.method} ${endpoint.path}`,
-        lines: [endpoint.params.length > 0 ? endpoint.params.map((param) => `${param.name} (${param.location})`).join(", ") : NO_PARAMS, endpoint.roles],
+        lines: [endpointChips(endpoint), endpoint.roles],
         marker: endpoint.marker,
         dim: endpoint.outOfScope,
         column: 1,
