@@ -36,7 +36,7 @@
  *   dropped and counted in `undrawn` — disclosed, never silently missing.
  */
 import type { SurfaceMarker, SurfacePagePayload } from "../../rpc/index.js";
-import { CARD_H, CARD_MID_ROW, CARD_W, GUTTER_W, V_PITCH, toSegments, type Cell, type IdeSegment } from "./ide-layout.js";
+import { CARD_H, CARD_MID_ROW, CARD_W, GUTTER_W, STROKE_ARMS, V_PITCH, fit, strokeGlyphs, toSegments, type Cell, type IdeSegment } from "./ide-layout.js";
 import { IDE_THEME, UNICODE_GLYPHS } from "./ide-theme.js";
 import { markerColor } from "./surface-model.js";
 
@@ -109,10 +109,8 @@ const endpointChips = (endpoint: SurfacePagePayload["functionalities"][number]["
   return endpoint.requiresAuth ? `${params} · ${AUTH_CHIP}` : params;
 };
 
-/** Truncate with an ellipsis or pad to exactly `width` — ide-layout's `fit`, which is private there. */
-function fit(text: string, width: number): string {
-  return text.length > width ? text.slice(0, width - UNICODE_GLYPHS.ellipsis.length) + UNICODE_GLYPHS.ellipsis : text.padEnd(width);
-}
+/** A card row fitted to the content block: ide-layout's own `fit`, truncating with its ellipsis or padding — the IDE's cards and the surface's are cut by one rule. */
+const fitRow = (text: string): string => fit(text, INNER_W, UNICODE_GLYPHS.ellipsis);
 
 /** A card's border colour — the IDE's kind colours by analogy: a functionality is the group (its Class), an endpoint the callable (its Function). */
 const accentColor = (column: 0 | 1): string => (column === 0 ? IDE_THEME.purple : IDE_THEME.cyan);
@@ -182,7 +180,7 @@ function paintCard(cells: (Cell | undefined)[][], { card, x, y }: Placed, select
     cells[bottom][x + i] = border(UNICODE_GLYPHS.h);
   }
 
-  const contents = [fit(`${card.marker.padEnd(MARKER_W)}${card.title}`, INNER_W), fit(card.lines[0] ?? "", INNER_W), fit(wired, INNER_W)];
+  const contents = [fitRow(`${card.marker.padEnd(MARKER_W)}${card.title}`), fitRow(card.lines[0] ?? ""), fitRow(wired)];
   contents.forEach((content, r) => {
     const row = y + 1 + r;
     cells[row][x] = border(UNICODE_GLYPHS.v);
@@ -197,27 +195,13 @@ function paintCard(cells: (Cell | undefined)[][], { card, x, y }: Placed, select
   });
 }
 
-// --- calls arrows: ide-layout's 4-bit stroke algebra, which is private there ---
+// --- calls arrows: ide-layout's 4-bit stroke algebra and stroke table, both imported — the
+// same arms and the same glyphs the IDE canvas draws its edges with ---
 
-/** The arms a stroke has through one gutter cell. */
-const U = 1;
-const D = 2;
-const L = 4;
-const R = 8;
+const { U, D, L, R } = STROKE_ARMS;
 
-/**
- * Arm mask → glyph, for the strokes a group draws — the sharp box-drawing set `ide-layout`
- * draws edges with: the turn out of a functionality under its straight arrow, the lane, the
- * branch into an endpoint, the last turn, and the run.
- */
-const STROKES: Record<number, string> = {
-  [U | D]: UNICODE_GLYPHS.v,
-  [L | R]: UNICODE_GLYPHS.h,
-  [L | D]: "┐",
-  [U | R]: "└",
-  [U | D | R]: "├",
-  [L | R | D]: "┬",
-};
+/** Arm mask → glyph: ide-layout's table for the sharp box-drawing set — the lane, the run, the turn out of a functionality under its straight arrow, the branch into an endpoint. */
+const STROKES: Record<number, string> = strokeGlyphs(UNICODE_GLYPHS);
 
 /** The one gutter lane, beside the functionality column (the IDE's first), and the column an arrowhead lands in. */
 const LANE_X = SURFACE_CARD_W;
@@ -283,7 +267,7 @@ export function surfaceLayout(input: SurfaceLayoutInput): SurfaceCanvas {
   const wide = input.width >= SURFACE_WIDE_MIN;
   const drawn = wide ? input.cards : input.cards.filter((card) => card.column === 0);
   const undrawn = input.cards.length - drawn.length;
-  if (drawn.length === 0) return { rows: [], width: 0, height: 0, undrawn, undrawnArrows: 0 };
+  if (drawn.length === 0) return { rows: [], width: input.width, height: 0, undrawn, undrawnArrows: 0 };
 
   const width = Math.max(input.width, wide ? 2 * SURFACE_CARD_W + SURFACE_GUTTER_W : SURFACE_CARD_W);
   const groups = groupCards(drawn);

@@ -45,7 +45,6 @@ import type {
   SurfaceNotFoundPayload,
   SurfaceOverviewPayload,
   SurfacePagePayload,
-  SurfacePalettePayload,
   SurfaceTargetRow,
   SurfaceTargetsPayload,
   SurfaceTipRow,
@@ -56,7 +55,6 @@ import { intendedLine, scopeRuleLine } from "../surface/render.js";
 import { buildRepeaterPrompt, buildSurfaceExplainPrompt, buildTestTipPrompt, type TestTipInput } from "./surface-agent.js";
 import { IDE_THEME } from "./ide-theme.js";
 import { INSPECTOR_W } from "./ide-model.js";
-import type { PaletteSearchLike } from "./palette-model.js";
 import { columnWidthOf } from "./text-width.js";
 
 export type SurfaceScreen = "targets" | "outline" | "leads" | "matrix";
@@ -97,11 +95,6 @@ export interface SurfaceDeps {
   overview(target: string): Promise<SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload>;
   page(target: string, ref: string): Promise<SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload>;
   detail(target: string, ref: string): Promise<SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload>;
-  /**
-   * The palette's search. The route wires it into the shared palette model (`createPaletteModel`) itself; this model keeps no palette state and never calls it.
-   * It admits `PaletteSearchLike` too: the palette bridge maps the rpc's answer into the palette model's shape (a miss becoming an empty match list).
-   */
-  palette(target: string, query: string, limit: number): Promise<SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload | PaletteSearchLike>;
 }
 
 export interface SurfaceRow {
@@ -170,8 +163,8 @@ export function markerColor(marker: SurfaceMarker | undefined): string {
   return IDE_THEME.text;
 }
 
-/** Terminal rows the route's chrome takes before the list: the title, the banner, the footer. */
-const CHROME_ROWS = 4;
+/** Terminal rows the route's chrome takes before the list: the title, the banner, the footer. The route reads this one — it keeps no copy to drift. */
+export const CHROME_ROWS = 4;
 /** The inspector panel's two border rows (tui's PanelBox draws its title inside the top one). */
 const INSPECTOR_BORDER_ROWS = 2;
 /**

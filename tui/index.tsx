@@ -33,6 +33,7 @@ import { reconcileWires } from "../src/view/ide-entry-model.js"
 import { cardsForPage, surfaceLayout } from "../src/view/surface-layout.js"
 import { clipColumns, columnWidthOf } from "../src/view/text-width.js"
 import {
+  CHROME_ROWS,
   createSurfaceModel,
   markerColor,
   SURFACE_KEYMAP,
@@ -576,6 +577,154 @@ async function describeViaSession(context: ReturnType<typeof usePlugin>, input: 
   return askSession(context, sessionID, buildExplainPrompt(input), "explain timed out")
 }
 
+// ---- overlays and panels the three routes share. ONE copy of each, at module scope, closed
+// over nothing: whatever differed between the routes is a prop. (They were closures inside the
+// routes — three palette overlays, three segment rows, two help overlays, two panel boxes.)
+
+/** One row of a help overlay: a section's title, or one of its lines. */
+export interface HelpRow {
+  text: string;
+  title: boolean;
+}
+
+/**
+ * The rows a help overlay shows in `budget` terminal rows: all of them when they fit; else the
+ * first ones and, for the rest, ONE line that says how many there are — `… +N more`, the exact
+ * count, where a bare `…` said nothing.
+ */
+export function clipHelpRows(rows: readonly HelpRow[], budget: number): HelpRow[] {
+  if (budget < 1) return [];
+  if (rows.length <= budget) return [...rows];
+  const shown = Math.max(0, budget - 1); // the count line takes a row of its own
+  return [...rows.slice(0, shown), { text: `… +${rows.length - shown} more`, title: false }];
+}
+
+/** The IDE model's help sections as a help overlay's rows: each title, then its lines. */
+const flatHelpRows = (sections: { title: string; lines: string[] }[]): HelpRow[] =>
+  sections.flatMap((section) => [{ text: section.title, title: true }, ...section.lines.map((text) => ({ text, title: false }))]);
+
+/**
+ * One canvas/minimap row: width-pinned height-1 segments (E7 verbatim; E3: the layout
+ * pads/truncates so a segment's text length IS its width). The click handler runs only on a
+ * segment carrying a ref — each route passes its own.
+ */
+function SegmentRow(props: { row: IdeSegment[]; onItemClick: (ref: string) => void }) {
+  return (
+    <box flexDirection="row" height={1} flexShrink={0}>
+      {...props.row.map((seg) => (
+        <text
+          width={seg.text.length}
+          height={1}
+          fg={seg.fg}
+          bg={seg.bg}
+          attributes={segmentAttributes(seg)}
+          onMouseDown={seg.ref !== undefined ? () => props.onItemClick(seg.ref!) : undefined}
+        >
+          {seg.text}
+        </text>
+      ))}
+    </box>
+  )
+}
+
+/**
+ * The jump overlay: a title line, the shared palette model's banner and rows (a click on a
+ * row is the route's own pick), an optional line under the rows — the surface palette's
+ * `… +N more` — and the route's key hint.
+ */
+function PaletteOverlay(props: { title: string; state: PaletteState; hint: string; more?: string; onPick: (index: number) => void }) {
+  return (
+    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
+      <text width="100%" height={1} flexShrink={0} fg="cyan">
+        {props.title}
+      </text>
+      {bannerLine(props.state.banner)}
+      <box flexDirection="column" paddingTop={0} flexGrow={1}>
+        {...props.state.rows.map((row, i) => (
+          <box flexDirection="row" height={1} flexShrink={0} backgroundColor={row.selected ? "gray" : undefined} onMouseDown={() => props.onPick(i)}>
+            <text width={3} height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
+              {row.selected ? "›" : " "}
+            </text>
+            <text height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
+              {`${row.ref}  (${row.kind})`}
+            </text>
+          </box>
+        ))}
+        {props.more === undefined ? [] : <text width="100%" height={1} flexShrink={0} fg={IDE_THEME.textMuted}>{props.more}</text>}
+      </box>
+      <text width="100%" height={1} flexShrink={0} fg="gray">
+        {props.hint}
+      </text>
+    </box>
+  )
+}
+
+/** Help: `rows` clipped to a terminal `height` rows tall (the exact remainder counted), over the close hint. */
+function HelpOverlay(props: { rows: HelpRow[]; height: number }) {
+  const shown = () => clipHelpRows(props.rows, props.height - 1) // minus the close line
+  return (
+    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
+      <box flexDirection="column" paddingTop={0} flexGrow={1}>
+        {...shown().map((row) => (
+          <text width="100%" height={1} flexShrink={0} fg={row.title ? "cyan" : undefined}>
+            {row.text === "" ? " " : row.text}
+          </text>
+        ))}
+      </box>
+      <text width="100%" height={1} flexShrink={0} fg="gray">
+        {"? or esc close"}
+      </text>
+    </box>
+  )
+}
+
+/**
+ * Full borders + title around a right/sidebar panel (UX round: panels were not delimited
+ * enough). Character-drawn per D4 — never border* props. `rows` is the body's row count and
+ * `width` the panel's; the content area is that width minus the two │ columns. `border` is
+ * the border colour (the theme's, unless a route lights it); a panel with `flexGrow` takes
+ * the width it is given instead of the terminal's.
+ */
+function PanelBox(props: { title: string; width: number; rows: number; flexGrow?: boolean; border?: string; children: JSX.Element }) {
+  const w = props.width
+  const title = ` ${props.title} `
+  const top = `╭${title}${"─".repeat(Math.max(0, w - 2 - title.length))}╮`
+  const bottom = `╰${"─".repeat(Math.max(0, w - 2))}╯`
+  const border = props.border ?? IDE_THEME.border
+  const side = () => (
+    <box flexDirection="column" width={1} flexShrink={0}>
+      {...Array.from({ length: Math.max(1, props.rows) }, () => (
+        <text width={1} height={1} flexShrink={0} fg={border}>
+          │
+        </text>
+      ))}
+    </box>
+  )
+  return (
+    <box
+      flexDirection="column"
+      width={props.flexGrow === true ? undefined : w}
+      flexGrow={props.flexGrow === true ? 1 : undefined}
+      flexShrink={0}
+      backgroundColor={IDE_THEME.panel}
+    >
+      <text width={w} height={1} flexShrink={0} fg={border}>
+        {top}
+      </text>
+      <box flexDirection="row" flexShrink={0}>
+        {side()}
+        <box flexDirection="column" width={w - 2} flexShrink={0}>
+          {props.children}
+        </box>
+        {side()}
+      </box>
+      <text width={w} height={1} flexShrink={0} fg={border}>
+        {bottom}
+      </text>
+    </box>
+  )
+}
+
 function CodeGraphRoute() {
   const context = usePlugin()
   // this TUI session's directory rides every rpc call as `root` (shared services
@@ -1023,49 +1172,11 @@ function CodeGraphRoute() {
           // summary lines above are shared by every mode (honesty rulings).
           const s = props.screen.state()
           if (s.mode !== "graph" || s.canvas === undefined) return []
-          return s.canvas.rows.map((row) => (
-            <box flexDirection="row" height={1} flexShrink={0}>
-              {...row.map((seg) => (
-                <text
-                  width={seg.text.length}
-                  height={1}
-                  fg={seg.fg}
-                  bg={seg.bg}
-                  onMouseDown={seg.ref !== undefined ? () => selectEgoNode(props.screen, seg.ref!) : undefined}
-                >
-                  {seg.text}
-                </text>
-              ))}
-            </box>
-          ))
+          return s.canvas.rows.map((row) => <SegmentRow row={row} onItemClick={(ref) => selectEgoNode(props.screen, ref)} />)
         })()}
       </box>
       <text width="100%" height={1} flexShrink={0} fg="gray">
         {props.screen.state().footer}
-      </text>
-    </box>
-  )
-
-  const PaletteOverlay = () => (
-    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
-      <text width="100%" height={1} flexShrink={0} fg="cyan">
-        {`jump to symbol: ${paletteState().filter}${paletteState().source === "snapshot" ? " (snapshot)" : ""}`}
-      </text>
-      {bannerLine(paletteState().banner)}
-      <box flexDirection="column" paddingTop={0} flexGrow={1}>
-        {...paletteState().rows.map((row, i) => (
-          <box flexDirection="row" height={1} flexShrink={0} backgroundColor={row.selected ? "gray" : undefined} onMouseDown={() => pickPaletteRow(i)}>
-            <text width={3} height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
-              {row.selected ? "›" : " "}
-            </text>
-            <text height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
-              {`${row.ref}  (${row.kind})`}
-            </text>
-          </box>
-        ))}
-      </box>
-      <text width="100%" height={1} flexShrink={0} fg="gray">
-        {"type to filter · ↑/↓ move · enter jump · esc or ctrl-c close"}
       </text>
     </box>
   )
@@ -1110,7 +1221,15 @@ function CodeGraphRoute() {
   return (
     <box flexDirection="column" width="100%" height="100%">
       {(() => {
-        if (paletteState().open) return <PaletteOverlay />
+        if (paletteState().open)
+          return (
+            <PaletteOverlay
+              title={`jump to symbol: ${paletteState().filter}${paletteState().source === "snapshot" ? " (snapshot)" : ""}`}
+              state={paletteState()}
+              hint="type to filter · ↑/↓ move · enter jump · esc or ctrl-c close"
+              onPick={pickPaletteRow}
+            />
+          )
         const s = top()
         if (s === undefined) return <MapView />
         if (s.kind === "symbols") return <SymbolsView screen={s} />
@@ -1586,145 +1705,21 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
     settleEntry()
   }
 
-  /** One canvas/minimap row: width-pinned height-1 segments (E7 verbatim; E3: the
-   * layout pads/truncates so a segment's text length IS its width). Mouse handlers
-   * only on segments carrying a ref. File-entry Task 5: the file-view canvas
-   * passes its own click handler (entry semantics) — default is the graph's. */
-  const SegmentRow = (rowProps: { row: IdeSegment[]; onItemClick?: (ref: string) => void }) => (
-    <box flexDirection="row" height={1} flexShrink={0}>
-      {...rowProps.row.map((seg) => (
-        <text
-          width={seg.text.length}
-          height={1}
-          fg={seg.fg}
-          bg={seg.bg}
-          attributes={segmentAttributes(seg)}
-          onMouseDown={seg.ref !== undefined ? () => (rowProps.onItemClick ?? clickSegment)(seg.ref!) : undefined}
-        >
-          {seg.text}
-        </text>
-      ))}
-    </box>
-  )
+  /** A side panel's body rows — the viewport height less the header, the command bar, the ask bar and the panel's own two border rows: what the shared PanelBox is given (it drew this itself while it lived here). */
+  const panelBodyRows = () => Math.max(1, dims().height - HEADER_ROWS - COMMAND_ROWS - ASK_ROWS - 2)
 
-  /** Full borders + title around a right/sidebar panel (UX round: panels were
-   *  not delimited enough). Character-drawn per D4 — never border* props. The
-   *  content area is the panel width minus the two │ columns; the body rows
-   *  are the viewport height minus the two border rows. */
-  const PanelBox = (panelProps: { title: string; width?: number; flexGrow?: boolean; children: JSX.Element }) => {
-    const w = panelProps.width ?? dims().width
-    const title = ` ${panelProps.title} `
-    const top = `╭${title}${"─".repeat(Math.max(0, w - 2 - title.length))}╮`
-    const bottom = `╰${"─".repeat(Math.max(0, w - 2))}╯`
-    const bodyRows = Math.max(1, dims().height - HEADER_ROWS - COMMAND_ROWS - ASK_ROWS - 2)
-    return (
-      <box
-        flexDirection="column"
-        width={panelProps.flexGrow === true ? undefined : w}
-        flexGrow={panelProps.flexGrow === true ? 1 : undefined}
-        flexShrink={0}
-        backgroundColor={IDE_THEME.panel}
-      >
-        <text width={w} height={1} flexShrink={0} fg={IDE_THEME.border}>
-          {top}
-        </text>
-        <box flexDirection="row" flexShrink={0}>
-          <box flexDirection="column" width={1} flexShrink={0}>
-            {...Array.from({ length: bodyRows }, () => (
-              <text width={1} height={1} flexShrink={0} fg={IDE_THEME.border}>
-                │
-              </text>
-            ))}
-          </box>
-          <box flexDirection="column" width={w - 2} flexShrink={0}>
-            {panelProps.children}
-          </box>
-          <box flexDirection="column" width={1} flexShrink={0}>
-            {...Array.from({ length: bodyRows }, () => (
-              <text width={1} height={1} flexShrink={0} fg={IDE_THEME.border}>
-                │
-              </text>
-            ))}
-          </box>
-        </box>
-        <text width={w} height={1} flexShrink={0} fg={IDE_THEME.border}>
-          {bottom}
-        </text>
-      </box>
-    )
+  /** A click on a palette row: the cursor moves there, the pick is made, and it re-centers the IDE model (the keyboard's select does the same). */
+  const pickPaletteRow = (i: number) => {
+    const s = paletteState()
+    palette.move(i - s.cursor)
+    const picked = palette.select()
+    syncPalette()
+    if (picked !== undefined) recenterIde(picked)
   }
 
   const headerRepoLabel = (s: IdeState): string => {
     if (repoBase === undefined) return s.header.repoLabel
     return s.header.repoLabel === "" ? repoBase : `${repoBase} · ${s.header.repoLabel}`
-  }
-
-  const IdePaletteOverlay = () => (
-    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
-      <text width="100%" height={1} flexShrink={0} fg="cyan">
-        {`jump to symbol: ${paletteState().filter}${paletteState().source === "snapshot" ? " (snapshot)" : ""}`}
-      </text>
-      {bannerLine(paletteState().banner)}
-      <box flexDirection="column" paddingTop={0} flexGrow={1}>
-        {...paletteState().rows.map((row, i) => (
-          <box
-            flexDirection="row"
-            height={1}
-            flexShrink={0}
-            backgroundColor={row.selected ? "gray" : undefined}
-            onMouseDown={() => {
-              const s = paletteState()
-              palette.move(i - s.cursor)
-              const picked = palette.select()
-              syncPalette()
-              if (picked !== undefined) recenterIde(picked)
-            }}
-          >
-            <text width={3} height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
-              {row.selected ? "›" : " "}
-            </text>
-            <text height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
-              {`${row.ref}  (${row.kind})`}
-            </text>
-          </box>
-        ))}
-      </box>
-      <text width="100%" height={1} flexShrink={0} fg="gray">
-        {"type to filter · ↑/↓ move · enter recenter · esc or ctrl-c close"}
-      </text>
-    </box>
-  )
-
-  const IdeHelpOverlay = (helpProps: { sections: { title: string; lines: string[] }[] }) => {
-    // flat rows: section titles cyan, body lines default; no scroll — clip to the
-    // viewport with a pinned "…" bottom line when the sections don't fit
-    const flatRows = () => {
-      const rows: { text: string; title: boolean }[] = []
-      for (const sec of helpProps.sections) {
-        rows.push({ text: sec.title, title: true })
-        for (const line of sec.lines) rows.push({ text: line, title: false })
-      }
-      return rows
-    }
-    const rows = () => {
-      const all = flatRows()
-      const budget = dims().height - 1 // minus the "? or esc close" footer
-      return all.length > budget ? [...all.slice(0, Math.max(0, budget - 1)), { text: "…", title: false }] : all
-    }
-    return (
-      <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
-        <box flexDirection="column" paddingTop={0} flexGrow={1}>
-          {...rows().map((row) => (
-            <text width="100%" height={1} flexShrink={0} fg={row.title ? "cyan" : undefined}>
-              {row.text === "" ? " " : row.text}
-            </text>
-          ))}
-        </box>
-        <text width="100%" height={1} flexShrink={0} fg="gray">
-          {"? or esc close"}
-        </text>
-      </box>
-    )
   }
 
   /** Task 5 ops overlay: the focused function's operations menu — the palette
@@ -1870,7 +1865,7 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
   )
 
   const SidebarView = (sideProps: { sidebar: NonNullable<IdeState["sidebar"]> }) => (
-    <PanelBox title="Explorer" width={SIDEBAR_W}>
+    <PanelBox title="Explorer" width={SIDEBAR_W} rows={panelBodyRows()}>
       {/* lines + minimap share the body height: the minimap keeps its rows and the
           lines take the rest (D1 model windowing — no scrollbox) */}
       {(() => {
@@ -1882,14 +1877,14 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
               {line.text === "" ? " " : line.text}
             </text>
           )),
-          ...minimapRows.map((row) => <SegmentRow row={row} />),
+          ...minimapRows.map((row) => <SegmentRow row={row} onItemClick={clickSegment} />),
         ]
       })()}
     </PanelBox>
   )
 
   const InspectorView = (inspProps: { inspector: NonNullable<IdeState["inspector"]>; overlay: boolean }) => (
-    <PanelBox title={inspProps.inspector.title} width={inspProps.overlay ? undefined : INSPECTOR_W} flexGrow={inspProps.overlay}>
+    <PanelBox title={inspProps.inspector.title} width={inspProps.overlay ? dims().width : INSPECTOR_W} flexGrow={inspProps.overlay} rows={panelBodyRows()}>
       {/* flattened sections (title fg cyan + lines), windowed by the model's scroll
           offset over its vh height — caller/callee lines carry refs and re-center */}
       {(() => {
@@ -1935,7 +1930,7 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
       return lines.slice(start, start + body)
     }
     return (
-      <PanelBox title="Chat" width={chatProps.overlay ? undefined : INSPECTOR_W} flexGrow={chatProps.overlay}>
+      <PanelBox title="Chat" width={chatProps.overlay ? dims().width : INSPECTOR_W} flexGrow={chatProps.overlay} rows={panelBodyRows()}>
         <box flexDirection="column" flexGrow={1}>
           {...visible().map((line) => (
             <text width="100%" height={1} flexShrink={0} fg={line.fg}>
@@ -2125,9 +2120,17 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
   return (
     <box flexDirection="column" width="100%" height="100%" backgroundColor={IDE_THEME.background}>
       {(() => {
-        if (paletteState().open) return <IdePaletteOverlay />
+        if (paletteState().open)
+          return (
+            <PaletteOverlay
+              title={`jump to symbol: ${paletteState().filter}${paletteState().source === "snapshot" ? " (snapshot)" : ""}`}
+              state={paletteState()}
+              hint="type to filter · ↑/↓ move · enter recenter · esc or ctrl-c close"
+              onPick={pickPaletteRow}
+            />
+          )
         const s = ideState()
-        if (s.help !== undefined) return <IdeHelpOverlay sections={s.help} />
+        if (s.help !== undefined) return <HelpOverlay rows={flatHelpRows(s.help)} height={dims().height} />
         // Task 5: the ops overlay is a full-screen overlay alongside help — it
         // swallows keys and screen while open (the route branch above)
         if (s.ops !== undefined) return <IdeOpsOverlay ops={s.ops} focusRef={s.focusRef} />
@@ -2172,7 +2175,7 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
                 </box>
               ) : (
                 <box flexDirection="column" flexGrow={1} backgroundColor={IDE_THEME.background}>
-                  {...(s.canvas?.rows ?? []).map((row) => <SegmentRow row={row} />)}
+                  {...(s.canvas?.rows ?? []).map((row) => <SegmentRow row={row} onItemClick={clickSegment} />)}
                 </box>
               )}
               {!chatOverlay && !overlayInspector && s.chat !== undefined ? (
@@ -2195,19 +2198,9 @@ function CodegraphIdeRoute(props: { initialRef?: string }) {
 // ---- the surface route (design §7.9). Thin like its siblings: what to show and what each key
 // does is the pure model's (src/view/surface-model.ts) and the pure composer's
 // (surface-layout.ts); this layer owns the view stack (title · banner · the list or the card
-// canvas beside the inspector · the notice line · the hint), the shared palette overlay, the
-// two overlays the model only flags (help, the ops menu), the agent bridge (`runAskAgent`) and
-// the repaint hook (`whenSettled`). It re-declares the IDE route's segment row, panel box and
-// palette/help overlays rather than sharing them: those are closures over that route's own
-// model, sync and dims, and that route is frozen.
-
-/**
- * Terminal rows the route's chrome takes — the model's own budget (`CHROME_ROWS`, private
- * there): the title, the banner, the notice line and the hint. The list windows to
- * `height - SURFACE_CHROME_ROWS` rows, so the rows fill the body exactly;
- * tests/view/surface-route.test.ts pins the two to each other.
- */
-export const SURFACE_CHROME_ROWS = 4
+// canvas beside the inspector · the notice line · the hint), the agent bridge (`runAskAgent`)
+// and the repaint hook (`whenSettled`). The segment row, the palette overlay, the help
+// overlay and the panel box are the ones at module scope, shared with the two IDE routes.
 
 /** The surface's operations (design §7.9 "ops menu"): open in Repeater, explain, custom ask. */
 export type SurfaceOp = "repeater" | "explain" | "custom"
@@ -2427,7 +2420,6 @@ export function SurfaceRoute(props: { target?: string }) {
       overview: (t) => surfaceOverviewViaRpc(client, t)(),
       page: (t, ref) => surfacePageViaRpc(client, t)(ref),
       detail: (t, ref) => surfaceDetailViaRpc(client, t)(ref),
-      palette: (t, query, limit) => surfacePaletteViaRpc(client, t)(query, limit),
     }),
   )
   const [state, setState] = createSignal<SurfaceState>(model().state())
@@ -2638,87 +2630,13 @@ export function SurfaceRoute(props: { target?: string }) {
     }
   })
 
-  /** One canvas row: width-pinned height-1 segments (the IDE's E7). The click handler is this route's own — the IDE's `clickSegment` closes over the IDE model. */
-  const SegmentRow = (rowProps: { row: IdeSegment[]; onItemClick: (ref: string) => void }) => (
-    <box flexDirection="row" height={1} flexShrink={0}>
-      {...rowProps.row.map((seg) => (
-        <text
-          width={seg.text.length}
-          height={1}
-          fg={seg.fg}
-          bg={seg.bg}
-          attributes={segmentAttributes(seg)}
-          onMouseDown={seg.ref !== undefined ? () => rowProps.onItemClick(seg.ref!) : undefined}
-        >
-          {seg.text}
-        </text>
-      ))}
-    </box>
-  )
-
-  /** The jump-to-node overlay: the shared palette model's rows, the banner it raised (an rpc failure, or a target it does not know — said, never an empty list), and the exact remainder of the rpc's cap. */
-  const PaletteOverlay = () => (
-    <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
-      <text width="100%" height={1} flexShrink={0} fg="cyan">
-        {`jump to node: ${paletteState().filter}`}
-      </text>
-      {bannerLine(paletteState().banner)}
-      <box flexDirection="column" paddingTop={0} flexGrow={1}>
-        {...paletteState().rows.map((row, i) => (
-          <box
-            flexDirection="row"
-            height={1}
-            flexShrink={0}
-            backgroundColor={row.selected ? "gray" : undefined}
-            onMouseDown={() => {
-              const p = paletteState()
-              palette.move(i - p.cursor)
-              const picked = palette.select()
-              syncPalette()
-              if (picked !== undefined) focusOrOpen(picked)
-            }}
-          >
-            <text width={3} height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
-              {row.selected ? "›" : " "}
-            </text>
-            <text height={1} flexShrink={0} fg={row.selected ? "black" : undefined}>
-              {`${row.ref}  (${row.kind})`}
-            </text>
-          </box>
-        ))}
-        {(() => {
-          // the cap the rpc applied, with its exact total — never a silently short list
-          const more = remainder(paletteTotal.total(), paletteState().rows.length)[0]
-          return more === undefined ? [] : <text width="100%" height={1} flexShrink={0} fg={IDE_THEME.textMuted}>{more}</text>
-        })()}
-      </box>
-      <text width="100%" height={1} flexShrink={0} fg="gray">
-        {"type to filter · ↑/↓ move · enter jump · esc or ctrl-c close"}
-      </text>
-    </box>
-  )
-
-  /** Help: the model's title and lines, clipped to the viewport with a pinned "…" when they do not fit. */
-  const HelpOverlay = (helpProps: { help: NonNullable<SurfaceState["help"]> }) => {
-    const budget = dims().height - 2 // the title and the close line
-    const lines = helpProps.help.lines.length > budget ? [...helpProps.help.lines.slice(0, Math.max(0, budget - 1)), "…"] : helpProps.help.lines
-    return (
-      <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
-        <box flexDirection="column" paddingTop={0} flexGrow={1}>
-          <text width="100%" height={1} flexShrink={0} fg="cyan">
-            {helpProps.help.title}
-          </text>
-          {...lines.map((line) => (
-            <text width="100%" height={1} flexShrink={0}>
-              {line === "" ? " " : line}
-            </text>
-          ))}
-        </box>
-        <text width="100%" height={1} flexShrink={0} fg="gray">
-          {"? or esc close"}
-        </text>
-      </box>
-    )
+  /** A click on a palette row: the cursor moves there, the pick is made, and it lands on the outline's row — or opens the node, when the outline does not list it (the keyboard's select does the same). */
+  const pickPaletteRow = (i: number) => {
+    const p = paletteState()
+    palette.move(i - p.cursor)
+    const picked = palette.select()
+    syncPalette()
+    if (picked !== undefined) focusOrOpen(picked)
   }
 
   /** The ops menu: the node every op is about in its title, one row per op, picked by its key or by click (there is no cursor: the model keeps none). */
@@ -2746,50 +2664,27 @@ export function SurfaceRoute(props: { target?: string }) {
   )
 
   /**
-   * The inspector: a bordered panel beside the list, exactly as tall as the body — its `height`
-   * lines and two border rows are the model's budget (D1: character-drawn, never border* props).
-   * The border lights while the panel owns the keys; a line carrying a ref opens that node.
+   * The inspector: the shared panel box, as tall as the body the model budgets — its `height`
+   * lines and two border rows (D1: character-drawn, never border* props). The border lights
+   * while the panel owns the keys; a line carrying a ref opens that node — or, for a wire,
+   * jumps to its row (`surfaceInspectorClick`).
    */
-  const InspectorSide = (sideProps: { border: string; rows: number }) => (
-    <box flexDirection="column" width={1} flexShrink={0}>
-      {...Array.from({ length: sideProps.rows }, () => (
-        <text width={1} height={1} flexShrink={0} fg={sideProps.border}>
-          │
-        </text>
-      ))}
-    </box>
-  )
   const InspectorPanel = (inspProps: { inspector: NonNullable<SurfaceState["inspector"]>; hasKeys: boolean }) => {
     const insp = inspProps.inspector
-    const border = inspProps.hasKeys ? IDE_THEME.cyan : IDE_THEME.border
-    // the title is already clipped to the panel's text width by the model (`…` and all), so the top border stays the panel's width
-    const title = ` ${insp.title} `
     return (
-      <box flexDirection="column" width={INSPECTOR_W} flexShrink={0} backgroundColor={IDE_THEME.panel}>
-        <text width={INSPECTOR_W} height={1} flexShrink={0} fg={border}>
-          {`╭${title}${"─".repeat(INSPECTOR_W - 2 - title.length)}╮`}
-        </text>
-        <box flexDirection="row" flexShrink={0}>
-          <InspectorSide border={border} rows={insp.height} />
-          <box flexDirection="column" width={INSPECTOR_W - 2} flexShrink={0}>
-            {...insp.lines.slice(insp.scroll, insp.scroll + insp.height).map((line) => (
-              <text
-                width="100%"
-                height={1}
-                flexShrink={0}
-                fg={line.dim === true ? IDE_THEME.textMuted : undefined}
-                onMouseDown={line.ref !== undefined ? () => surfaceInspectorClick(model(), line) : undefined}
-              >
-                {line.text === "" ? " " : line.text}
-              </text>
-            ))}
-          </box>
-          <InspectorSide border={border} rows={insp.height} />
-        </box>
-        <text width={INSPECTOR_W} height={1} flexShrink={0} fg={border}>
-          {`╰${"─".repeat(INSPECTOR_W - 2)}╯`}
-        </text>
-      </box>
+      <PanelBox title={insp.title} width={INSPECTOR_W} rows={insp.height} border={inspProps.hasKeys ? IDE_THEME.cyan : IDE_THEME.border}>
+        {insp.lines.slice(insp.scroll, insp.scroll + insp.height).map((line) => (
+          <text
+            width="100%"
+            height={1}
+            flexShrink={0}
+            fg={line.dim === true ? IDE_THEME.textMuted : undefined}
+            onMouseDown={line.ref !== undefined ? () => surfaceInspectorClick(model(), line) : undefined}
+          >
+            {line.text === "" ? " " : line.text}
+          </text>
+        ))}
+      </PanelBox>
     )
   }
 
@@ -2825,7 +2720,7 @@ export function SurfaceRoute(props: { target?: string }) {
     }
     const { cards, wires } = cardsForPage(s.cards.page)
     const canvas = surfaceLayout({ cards, wires, width: listProps.width, ...(s.cards.selectedRef !== undefined ? { selectedRef: s.cards.selectedRef } : {}) })
-    const body = Math.max(1, dims().height - SURFACE_CHROME_ROWS - (canvas.undrawn > 0 ? 1 : 0))
+    const body = Math.max(1, dims().height - CHROME_ROWS - (canvas.undrawn > 0 ? 1 : 0))
     const anchor = surfaceCanvasAnchor(canvas, s.cards.selectedRef, body)
     return (
       <box flexDirection="column" flexGrow={1} backgroundColor={IDE_THEME.background}>
@@ -2848,9 +2743,19 @@ export function SurfaceRoute(props: { target?: string }) {
   return (
     <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
       {(() => {
-        if (paletteState().open) return <PaletteOverlay />
+        if (paletteState().open)
+          return (
+            <PaletteOverlay
+              title={`jump to node: ${paletteState().filter}`}
+              state={paletteState()}
+              hint="type to filter · ↑/↓ move · enter jump · esc or ctrl-c close"
+              more={remainder(paletteTotal.total(), paletteState().rows.length)[0]} // the cap the rpc applied, with its exact total — never a silently short list
+              onPick={pickPaletteRow}
+            />
+          )
         const s = state()
-        if (s.help !== undefined) return <HelpOverlay help={s.help} />
+        if (s.help !== undefined)
+          return <HelpOverlay rows={[{ text: s.help.title, title: true }, ...s.help.lines.map((text) => ({ text, title: false }))]} height={dims().height} />
         if (s.opsOpen === true) {
           const menu = surfaceOps(model().state())
           if (menu !== undefined) return <OpsOverlay focusLine={menu.focusLine} items={menu.items} />

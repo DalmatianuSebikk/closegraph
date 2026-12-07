@@ -113,6 +113,9 @@ const D = 2;
 const L = 4;
 const R = 8;
 
+/** The four arms of a gutter cell's stroke, as the bit masks the stroke table is keyed by — ONE definition for both canvases: the surface page's arrows (surface-layout.ts) are looked up in the same table. */
+export const STROKE_ARMS = { U, D, L, R } as const;
+
 const isVerticalOnly = (arms: number): boolean => (arms & (U | D)) !== 0 && (arms & (L | R)) === 0;
 const isHorizontalOnly = (arms: number): boolean => (arms & (L | R)) !== 0 && (arms & (U | D)) === 0;
 
@@ -120,8 +123,9 @@ const isHorizontalOnly = (arms: number): boolean => (arms & (L | R)) !== 0 && (a
  * Stroke mask → character. UNICODE gets the sharp corners/junctions (┐┘└┌├┤┬┴┼ —
  * the GlyphSet's rounded corners are card chrome, not edge strokes). The ASCII set
  * has no junction glyphs, so every mixed-arm mask collapses to its corner char "+".
+ * Exported for the surface canvas, whose calls arrows are the same strokes.
  */
-function strokeGlyphs(g: GlyphSet): Record<number, string> {
+export function strokeGlyphs(g: GlyphSet): Record<number, string> {
   if (g.h === "-") {
     return {
       [U]: g.v, [D]: g.v, [U | D]: g.v,
@@ -138,8 +142,8 @@ function strokeGlyphs(g: GlyphSet): Record<number, string> {
   };
 }
 
-/** Truncate with the glyph set's ellipsis or pad to exactly `width` (we clip ourselves). */
-function fit(textValue: string, width: number, ellipsis: string): string {
+/** Truncate with the glyph set's ellipsis or pad to exactly `width` (we clip ourselves). Exported for the surface canvas, which fits its card rows by the same rule. */
+export function fit(textValue: string, width: number, ellipsis: string): string {
   return textValue.length > width ? textValue.slice(0, Math.max(0, width - ellipsis.length)) + ellipsis : textValue.padEnd(width);
 }
 

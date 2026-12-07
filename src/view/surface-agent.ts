@@ -86,7 +86,8 @@ export function buildTestTipPrompt(input: TestTipInput): string {
     `Tip: ${input.technique} — ${input.why}`,
     `Try: ${input.try}`,
   ];
-  if (input.cwe !== undefined) lines.push(`CWE: ${input.cwe}`);
+  // the rule names no CWE — or names an empty one: a label with nothing behind it is not printed
+  if (input.cwe !== undefined && input.cwe !== "") lines.push(`CWE: ${input.cwe}`);
   // the note is `—` when the verdict was posted without one: nothing recorded, said so
   if (input.tested !== undefined) lines.push(`Tested before: ${input.tested.outcome} — ${input.tested.note ?? "—"}`);
   if (input.evidence.length > 0) lines.push(`Evidence: ${input.evidence.join(", ")}`);
