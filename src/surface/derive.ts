@@ -18,6 +18,8 @@ import {
 } from "./normalize";
 import { assertHeadersAllowed, endpointFactsAttrs, responseSeenOf, sanitizeResponse, type SanitizedResponse } from "./facts";
 import { resolveSurfaceRef } from "./resolve";
+import { tipsOf } from "./derived";
+import { leadRef } from "./render";
 import {
   makeSurfaceNodeId,
   type IngestInput,
@@ -48,6 +50,26 @@ export interface IngestResult {
   /** Role nodes of the target after the call — the summary's honest total. */
   rolesTotal: number;
   rejectedClaims: RejectedClaim[];
+  /**
+   * Verdicts this call stored under a rule no tip has on their subject. Stored
+   * all the same — the analyst's record — and named here with the tips there,
+   * because such a verdict ticks none of them.
+   */
+  unmatchedVerdicts: UnmatchedVerdict[];
+}
+
+/** A verdict stored under a rule no tip has on its subject. */
+export interface UnmatchedVerdict {
+  /** The subject as the query tool resolves it: `METHOD /path`, or a functionality's ref. */
+  ref: string;
+  ruleId: string;
+  /** Rules of the tips on that subject, sorted — the ids a verdict there must name to tick. Empty when it has no tip. */
+  tipRules: string[];
+}
+
+/** Code-unit order — what `.sort()` gives a string array — for one key of two fields. */
+function order(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 const COOKIE_SEEN_CAP = 50;
@@ -550,7 +572,8 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
 
   // Verdict claims: one record per rule on the lead's subject. `ruleId` is not
   // validated against a pack — a verdict for an unknown rule is stored and
-  // rendered as such later.
+  // rendered as such later; the result names the ones no tip has (below).
+  const storedVerdicts: { subjectId: string; ruleId: string }[] = [];
   for (const claim of input.claims?.verdicts ?? []) {
     const storedIds = admitEvidence("verdict", claim.ref, claim.evidence);
     if (storedIds === undefined) continue;
@@ -593,6 +616,7 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     else verdicts[verdicts.indexOf(prior)] = record; // latest wins, firstSeen kept
     subject.attrs.verdicts = verdicts;
     subject.attrs.lastSeen = nowIso;
+    storedVerdicts.push({ subjectId: subject.id, ruleId: claim.ruleId });
   }
 
   store.recomputeScope(); // ALWAYS — scope flags reflect the final rules
@@ -600,6 +624,20 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     [...new Set(input.observations.map((obs) => obs.source))],
     nowIso,
   );
+
+  // tips are derived, and a tip reads the verdict with ITS rule id on ITS
+  // subject — so a record under a rule no tip has there ticks nothing. It is
+  // the analyst's record and stays; the result names it with the tips there
+  const tips = tipsOf(store);
+  const unmatchedVerdicts: UnmatchedVerdict[] = [];
+  for (const { subjectId, ruleId } of storedVerdicts) {
+    const own = tips.get(subjectId) ?? [];
+    if (own.some((tip) => tip.ruleId === ruleId)) continue;
+    const ref = leadRef(store, { onRef: subjectId });
+    if (unmatchedVerdicts.some((v) => v.ref === ref && v.ruleId === ruleId)) continue;
+    unmatchedVerdicts.push({ ref, ruleId, tipRules: [...new Set(own.map((tip) => tip.ruleId))].sort() });
+  }
+  unmatchedVerdicts.sort((a, b) => order(a.ref, b.ref) || order(a.ruleId, b.ruleId));
 
   return {
     target,
@@ -614,5 +652,6 @@ export function deriveIngest(store: SurfaceStore, input: IngestInput, nowIso: st
     rolesCreatedBy: { "agent-created": rolesCreatedBy["agent-created"].sort(), given: rolesCreatedBy.given.sort() },
     rolesTotal: store.nodesOf("Role").length,
     rejectedClaims,
+    unmatchedVerdicts,
   };
 }

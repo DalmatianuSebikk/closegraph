@@ -925,7 +925,22 @@ export const TIP_RULES: TipRule[] = [
 // ---- order and markers ----
 
 /** Untested, or tested without an answer yet. */
-const isOpen = (tip: Tip): boolean => tip.verdict === undefined || tip.verdict.outcome === "inconclusive";
+export const isOpen = (tip: Tip): boolean => tip.verdict === undefined || tip.verdict.outcome === "inconclusive";
+
+/** A tip set's testing tally — the tick's three numbers: how many tips, how many carry a stored verdict, how many are still open. A tip counts once (a page lists an endpoint's tip under each functionality that calls it). */
+export function tipCounts(tips: readonly Tip[]): { tips: number; tested: number; open: number } {
+  const seen = new Set<string>();
+  let tested = 0;
+  let open = 0;
+  for (const tip of tips) {
+    const key = `${tip.onRef}|${tip.ruleId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (tip.verdict !== undefined) tested += 1;
+    if (isOpen(tip)) open += 1;
+  }
+  return { tips: seen.size, tested, open };
+}
 
 /** The groups of design §7.6, in order: confirmed → open role gap → other open evidence → open name → not-exploitable. */
 function groupOf(tip: Tip): number {

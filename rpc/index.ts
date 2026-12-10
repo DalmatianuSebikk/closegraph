@@ -9,6 +9,20 @@ import type { RiskBucket } from "../src/view/risk.js";
 import type { Cell } from "../src/surface/capability.js";
 import type { TipMarker } from "../src/surface/tips.js";
 import type { VerdictOutcome } from "../src/surface/types.js";
+import type { SurfaceSnapshot } from "../src/surface/types.js";
+import type { Tip } from "../src/surface/tips.js";
+
+/** Lossless, read-only presentation input; no new persisted schema. */
+export interface SurfaceWorkspacePayload {
+  revision: string;
+  snapshot: SurfaceSnapshot;
+  tips: Tip[];
+  endpoints: (SurfaceEndpointCard & { id: string })[];
+  functionalities: (SurfaceFunctionalityRow & { id: string })[];
+  roles: { name: string; rank?: number; origin: "given" | "agent-created" }[];
+  readOnly?: true;
+}
+export type SurfaceWorkspaceResult = SurfaceWorkspacePayload | { revision: string; unchanged: true } | SurfaceNotFoundPayload | UnavailablePayload;
 
 export type GraphSource = "built" | "snapshot";
 export type GraphStaleness = "fresh" | "unknown";
@@ -213,7 +227,7 @@ export interface SurfaceOverviewCounts {
   confirmed: number;
   notExploitable: number;
   inconclusive: number;
-  /** The endpoints no functionality calls — observed surface attached to nothing. The outline lists endpoints under their functionalities, so it says how many it cannot show. */
+  /** The endpoints no functionality calls — observed surface attached to nothing. Exactly the length of `unmapped`. */
   unmappedEndpoints: number;
 }
 
@@ -235,6 +249,10 @@ export interface SurfacePageRow {
   endpoints: number;
   /** The strongest marker beneath the page. */
   marker: SurfaceMarker;
+  /** The tips beneath the page — the set its marker reads: how many, how many tested with a stored verdict, how many still open. */
+  tips: number;
+  tested: number;
+  open: number;
   outOfScope: boolean;
 }
 
@@ -252,6 +270,10 @@ export interface SurfaceFunctionalityRow {
   pageRef: string;
   /** The strongest marker beneath the functionality, its endpoints' included. */
   marker: SurfaceMarker;
+  /** The tips beneath the functionality — the set its marker reads: how many, how many tested with a stored verdict, how many still open. */
+  tips: number;
+  tested: number;
+  open: number;
   outOfScope: boolean;
   /** The access claim; both absent when the functionality has none. */
   intendedRoles?: string[];
@@ -290,6 +312,8 @@ export interface SurfaceOverviewPayload extends SurfaceEnvelope {
   functionalities: SurfaceFunctionalityRow[];
   /** Every OPEN lead in tip order; NOT capped — the view windows. */
   leads: SurfaceLead[];
+  /** Every endpoint no functionality calls, as a card: `counts.unmappedEndpoints` of them, by path then method. The outline lists them in a group of their own. */
+  unmapped: SurfaceEndpointCard[];
 }
 
 export interface SurfaceParamChip {
@@ -307,10 +331,16 @@ export interface SurfaceEndpointCard {
   requiresAuth: boolean;
   /** Who reached it as which role: `admin ok (200 ×2) · viewer ?`. */
   roles: string;
+  /** The same cells without the statuses — one per known role, in matrix order: the outline's row reads these. */
+  matrix: SurfaceMatrixCell[];
   outOfScope: boolean;
   stateChanging: boolean;
   /** The tips on the endpoint. */
   tips: number;
+  /** The tips a verdict was posted for — answered or not. */
+  tested: number;
+  /** The tips still worth a look: untested, or tested without an answer (inconclusive). */
+  open: number;
 }
 
 export interface SurfacePageFunctionality {
@@ -494,6 +524,15 @@ export const closegraphRpc = {
     // ---- the surface: every input a closed object; the payload types above are the contract ----
     surfaceTargets: { input: { type: "object", properties: {}, additionalProperties: false }, output: object },
     surfaceOverview: { input: surfaceTargetInput, output: object },
+    surfaceWorkspace: {
+      input: {
+        type: "object",
+        properties: { ...targetProperty, revision: { type: "string" } },
+        required: ["target"],
+        additionalProperties: false,
+      },
+      output: object,
+    },
     surfacePage: { input: surfaceRefInput, output: object },
     surfaceDetail: { input: surfaceRefInput, output: object },
     surfacePalette: {

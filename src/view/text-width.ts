@@ -51,3 +51,29 @@ export function clipColumns(text: string, width: number): string {
   }
   return clipped
 }
+
+/** `text` at exactly `width` columns: whole, or cut at the edge (the caller decides where the cut falls). */
+export function padColumns(text: string, width: number): string {
+  const used = columnWidthOf(text)
+  return used >= width ? clipColumns(text, width) : text + " ".repeat(width - used)
+}
+
+/**
+ * `text` fitted to exactly `width` columns: whole, or cut with an ellipsis — at the end, or
+ * (`keepTail`) keeping the last columns too, so a path keeps the segment that tells
+ * `/api/item-a` from `/api/item-b` while its head is cut.
+ */
+export function fitColumns(text: string, width: number, keepTail = false): string {
+  if (columnWidthOf(text) <= width) return padColumns(text, width)
+  if (!keepTail) return padColumns(clipColumns(text, width - 1) + "…", width)
+  const head = Math.floor((width - 1) / 2)
+  let tail = ""
+  let used = 0
+  for (const char of [...text].reverse()) {
+    const columns = columnsOf(char)
+    if (columns === 0 || used + columns > width - 1 - head) break
+    tail = char + tail
+    used += columns
+  }
+  return padColumns(clipColumns(text, head) + "…" + tail, width)
+}

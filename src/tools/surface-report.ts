@@ -16,7 +16,7 @@ import { capabilityOf, tipsOf } from "../surface/derived.js";
 import type { RoleInfo } from "../surface/capability.js";
 import { leadRef, markerColumn, neverExercised, scopeRuleLine } from "../surface/render.js";
 import { leadsOf } from "../surface/tips.js";
-import type { VerdictOutcome, VerdictRecord } from "../surface/types.js";
+import type { VerdictOutcome, VerdictRecord, SurfaceNode } from "../surface/types.js";
 
 const TARGETS_CAP = 20;
 const UNMAPPED_CAP = 10;
@@ -35,6 +35,11 @@ interface SurfaceCounts {
   methods: Record<string, number>;
 }
 
+/** The endpoints no functionality calls: observed surface attached to nothing — no `calls` edge leads to them. The report's to-do list and the overview's `unmapped` cards are this list; `counts` says its length. */
+export function unmappedEndpoints(store: SurfaceStore): SurfaceNode[] {
+  return store.nodesOf("Endpoint").filter((e) => !store.edgesOf(e.id).some((ed) => ed.kind === "calls" && ed.to === e.id));
+}
+
 /** A target's kind counts and what follows from them. Shared with the surface RPC (src/surface-rpc-methods.ts): the targets listing and the overview count the same way. */
 export function counts(store: SurfaceStore): SurfaceCounts {
   const endpoints = store.nodesOf("Endpoint");
@@ -43,7 +48,7 @@ export function counts(store: SurfaceStore): SurfaceCounts {
     const method = e.attrs.method as string;
     methods[method] = (methods[method] ?? 0) + 1;
   }
-  const unmapped = endpoints.filter((e) => !store.edgesOf(e.id).some((ed) => ed.kind === "calls" && ed.to === e.id));
+  const unmapped = unmappedEndpoints(store);
   return {
     pages: store.nodesOf("Page").length,
     functionalities: store.nodesOf("Functionality").length,
@@ -103,10 +108,7 @@ function renderTarget(store: SurfaceStore, note: string): { content: string; met
           .map(([m, n]) => `${m} ${n}`)
           .join(", ")})`
       : "";
-  const unmappedRefs = store
-    .nodesOf("Endpoint")
-    .filter((e) => !store.edgesOf(e.id).some((ed) => ed.kind === "calls" && ed.to === e.id))
-    .map((e) => `  - ${e.name}`);
+  const unmappedRefs = unmappedEndpoints(store).map((e) => `  - ${e.name}`);
   const lines = [
     `closegraph surface report — target: ${store.target}${note}`,
     `scope: ${scope.length > 0 ? scope.map(scopeRuleLine).join(", ") : "(unset — everything recorded is in scope)"}`,

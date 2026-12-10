@@ -166,10 +166,15 @@ that feeds them:
   winning. The `ref` is the lead's **subject** — the one the prompt names as
   `Subject:`, printed on the lead line (`METHOD /path` for an endpoint,
   `<page-url> :: <name>` for a functionality; a rolled-up line names it with
-  `[on <ref>]`). The `ruleId` is the rule named in parentheses at the end of
-  that line in `closegraph_surface_report`
+  `[on <ref>]`). The `ruleId` is the tip's rule id: the one the query tool
+  prints at the end of the tip line (`[rule: xss-reflected-html]`), the rule
+  named in parentheses at the end of the lead line in
+  `closegraph_surface_report`
   (`GET /search — try XSS (xss-reflected-html)`); the prompt names it too, on
-  its `Rule:` line. A verdict without a `ref` or a `ruleId` rejects the whole
+  its `Rule:` line. A verdict under any other id is stored all the same — the
+  analyst's record — but sits on no tip and ticks nothing; the ingest summary
+  names each one with the tips on its subject. A verdict without a `ref` or a
+  `ruleId` rejects the whole
   call; one whose `ref` resolves to nothing, or to several nodes, is rejected
   on its own (`unknown ref` / `ambiguous ref` under `rejected claims:`). Its
   `evidence` cites the observation ids of the same call or the stored ids of

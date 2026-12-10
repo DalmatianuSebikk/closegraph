@@ -31,18 +31,20 @@ import type {
   SurfaceTipRow,
   SurfaceVerdict,
   UnavailablePayload,
+  SurfaceWorkspacePayload,
+  SurfaceWorkspaceResult,
 } from "../rpc/index.js";
 import { optionalNumberField, optionalStringField, stringField, type Handler } from "./rpc-methods.js";
 import { capabilityOf, tipsOf } from "./surface/derived.js";
-import type { Cell, FunctionalityIntent, RoleInfo } from "./surface/capability.js";
+import { cellOf, type Cell, type EndpointRoleStat, type FunctionalityIntent, type RoleInfo } from "./surface/capability.js";
 import { normalizeTarget, urlPathname } from "./surface/normalize.js";
 import { leadRef, orphanVerdicts, rolesLine, type OrphanVerdict } from "./surface/render.js";
 import { resolveSurfaceRef } from "./surface/resolve.js";
 import type { SurfaceHandle, SurfaceService } from "./surface/surface-service.js";
 import type { SurfaceStore } from "./surface/store.js";
-import { isStateChanging, leadsOf, markerFor, type Tip } from "./surface/tips.js";
+import { isStateChanging, leadsOf, markerFor, tipCounts, type Tip } from "./surface/tips.js";
 import type { SurfaceNode, VerdictRecord } from "./surface/types.js";
-import { counts, testedCounts } from "./tools/surface-report.js";
+import { counts, testedCounts, unmappedEndpoints } from "./tools/surface-report.js";
 import {
   bareRoleName,
   endpointChips,
@@ -122,6 +124,11 @@ function matrixOf(cells: Map<string, Cell> | undefined, roles: readonly RoleInfo
   return roles.map(({ name }) => ({ role: name, cell: cells?.get(name) ?? "?" }));
 }
 
+/** An endpoint's stat per role as the matrix's cells: its roles line without the statuses. */
+function endpointCells(stats: Map<string, EndpointRoleStat> | undefined): Map<string, Cell> {
+  return new Map([...(stats ?? [])].map(([name, stat]) => [name, cellOf(stat)]));
+}
+
 type IntendedFields = Pick<SurfacePageFunctionality, "intendedRoles" | "intendedProvenance" | "intendedBecause">;
 
 /** A functionality's access claim in the payload's field names; `{}` when it has none, so the fields stay absent. */
@@ -185,20 +192,22 @@ function cappedIds(ids: readonly string[]): { total: number; ids: string[] } {
   return { total: ids.length, ids: ids.slice(0, EVIDENCE_CAP) };
 }
 
-/** An endpoint as a functionality's card lists it. */
+/** An endpoint as a functionality's card lists it — and as the overview's `unmapped` group does. */
 function endpointCard(store: SurfaceStore, tips: Map<string, Tip[]>, node: SurfaceNode): SurfaceEndpointCard {
   const capability = capabilityOf(store);
+  const own = tips.get(node.id) ?? [];
   return {
     ref: refOf(store, node),
     method: node.attrs.method as string,
     path: node.attrs.path as string,
-    marker: markerFor(tips.get(node.id) ?? []),
+    marker: markerFor(own),
     params: endpointChips(store, node),
     requiresAuth: node.attrs.requiresAuth === true,
     roles: rolesLine(capability.byEndpoint.get(node.id), capability.roles),
+    matrix: matrixOf(endpointCells(capability.byEndpoint.get(node.id)), capability.roles),
     outOfScope: node.outOfScope,
     stateChanging: isStateChanging(node.attrs.method),
-    tips: tips.get(node.id)?.length ?? 0,
+    ...tipCounts(own),
   };
 }
 
@@ -231,12 +240,14 @@ function pageFunctionality(store: SurfaceStore, tips: Map<string, Tip[]>, node: 
 /** A functionality as the overview lists it — one row, no cards: enough for the outline to say what it is while its page is closed. */
 function functionalityRow(store: SurfaceStore, tips: Map<string, Tip[]>, node: SurfaceNode): SurfaceFunctionalityRow {
   const capability = capabilityOf(store);
+  const beneath = functionalityTips(store, tips, node.id);
   return {
     ref: refOf(store, node),
     name: node.name,
     ...descriptionOf(node),
     pageRef: String(node.attrs.pageRef),
-    marker: markerFor(functionalityTips(store, tips, node.id)),
+    marker: markerFor(beneath),
+    ...tipCounts(beneath),
     outOfScope: node.outOfScope,
     ...intendedFields(capability.intent.get(node.id)),
     matrix: matrixOf(capability.byFunctionality.get(node.id), capability.roles),
@@ -290,12 +301,17 @@ function searchNames(node: SurfaceNode): string {
  * surface tools bind to (src/index.ts creates it once and hands it to both).
  */
 export function createSurfaceRpcHandlers(surface: SurfaceService): {
+  surfaceWorkspace: Handler<SurfaceWorkspaceResult>;
   surfaceTargets: Handler<SurfaceTargetsPayload | UnavailablePayload>;
   surfaceOverview: Handler<SurfaceOverviewPayload | SurfaceNotFoundPayload | UnavailablePayload>;
   surfacePage: Handler<SurfacePagePayload | SurfaceNotFoundPayload | UnavailablePayload>;
   surfaceDetail: Handler<SurfaceDetailPayload | SurfaceNotFoundPayload | UnavailablePayload>;
   surfacePalette: Handler<SurfacePalettePayload | SurfaceNotFoundPayload | UnavailablePayload>;
 } {
+  // Store identity distinguishes a reloaded snapshot even if its ingest counter matches.
+  const workspaceCache = new WeakMap<SurfaceStore, { calls: number; payload: SurfaceWorkspacePayload }>();
+  const epoch = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let generation = 0;
   /**
    * One known target's handle for `fn`, or the typed answer instead of a
    * throw. A target that was never ingested is a miss naming the targets that
@@ -317,6 +333,32 @@ export function createSurfaceRpcHandlers(surface: SurfaceService): {
   }
 
   return {
+    async surfaceWorkspace(input, _ctx): Promise<SurfaceWorkspaceResult> {
+      return guard(input, (handle) => {
+        const { store } = handle;
+        const calls = store.meta().ingestCalls;
+        let cached = workspaceCache.get(store);
+        if (cached === undefined || cached.calls !== calls) {
+          const tips = tipsOf(store);
+          const capability = capabilityOf(store);
+          const payload: SurfaceWorkspacePayload = {
+            revision: `${epoch}:${++generation}`,
+            snapshot: structuredClone(store.toSnapshot()),
+            tips: structuredClone([...tips.values()].flat()),
+            endpoints: store.nodesOf("Endpoint").map((node) => ({ id: node.id, ...endpointCard(store, tips, node) })),
+            functionalities: store.nodesOf("Functionality").map((node) => ({ id: node.id, ...functionalityRow(store, tips, node) })),
+            roles: capability.roles.map(({ name, rank, origin }) => ({ name, ...(rank === undefined ? {} : { rank }), origin })),
+            ...(handle.readOnly ? { readOnly: true as const } : {}),
+          };
+          cached = { calls, payload };
+          workspaceCache.set(store, cached);
+        }
+        if (optionalStringField(input, "revision") === cached.payload.revision) {
+          return { revision: cached.payload.revision, unchanged: true as const };
+        }
+        return structuredClone(cached.payload);
+      });
+    },
     async surfaceTargets(_input, _ctx): Promise<SurfaceTargetsPayload | UnavailablePayload> {
       try {
         const targets: SurfaceTargetRow[] = [];
@@ -352,13 +394,15 @@ export function createSurfaceRpcHandlers(surface: SurfaceService): {
         const pages: SurfacePageRow[] = store.nodesOf("Page").map((page) => {
           const functionalities = pageFunctionalities(store, page);
           const endpoints = new Set(functionalities.flatMap((fn) => functionalityLinks(store, fn).endpoints.map((endpoint) => endpoint.id)));
+          const beneath = functionalities.flatMap((fn) => functionalityTips(store, tips, fn.id));
           return {
             ref: refOf(store, page),
             name: pageName(String(page.attrs.url)),
             url: String(page.attrs.url),
             functionalities: functionalities.length,
             endpoints: endpoints.size,
-            marker: markerFor(functionalities.flatMap((fn) => functionalityTips(store, tips, fn.id))),
+            marker: markerFor(beneath),
+            ...tipCounts(beneath),
             outOfScope: page.outOfScope,
           };
         });
@@ -390,6 +434,10 @@ export function createSurfaceRpcHandlers(surface: SurfaceService): {
             .sort((a, b) => byString(a.pageRef, b.pageRef) || byString(a.name, b.name)),
           // NOT capped — the view windows
           leads: leads.map((tip) => leadRow(store, tip)),
+          // as many as `unmappedEndpoints` above, from the report tool's own list: the outline's last group
+          unmapped: unmappedEndpoints(store)
+            .map((endpoint) => endpointCard(store, tips, endpoint))
+            .sort((a, b) => byString(a.path, b.path) || byString(a.method, b.method)),
         };
       });
     },
