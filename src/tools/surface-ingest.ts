@@ -53,6 +53,19 @@ function renderSummary(result: IngestResult): string {
   const o = result.observations;
   lines.push(`observations: ${o.total} total — new ${o.new}, merged ${o.merged}, out-of-scope ${o.outOfScope}`);
 
+  // stored all the same, but a verdict under a rule no tip has on its subject
+  // ticks nothing — said here, with the tips there, in the terms the query prints
+  if (result.unmatchedVerdicts.length > 0) {
+    lines.push(
+      `verdicts stored under a rule no tip has on their subject: ${result.unmatchedVerdicts.length} — they tick nothing; a verdict's ruleId is the tip's [rule: …] as closegraph_surface_query prints it`,
+    );
+    for (const v of result.unmatchedVerdicts.slice(0, REJECTED_ECHO_CAP)) {
+      lines.push(`  - ${v.ref}: ${v.ruleId} (tips there: ${v.tipRules.length > 0 ? v.tipRules.join(", ") : "none"})`);
+    }
+    const hidden = result.unmatchedVerdicts.length - REJECTED_ECHO_CAP;
+    if (hidden > 0) lines.push(`  … +${hidden} more`);
+  }
+
   if (result.rejectedClaims.length > 0) {
     lines.push(`rejected claims: ${result.rejectedClaims.length} (nothing applied for them)`);
     for (const claim of result.rejectedClaims.slice(0, REJECTED_ECHO_CAP)) {
@@ -71,7 +84,7 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
       "Ingest RAW black-box observations for one target — exactly as observed (method, url, params, response status, cookies), never summarized or invented; source tells where each was seen (puppeteer, burp-proxy, burp-request, openapi, manual). " +
       "Claims name functionalities and MUST cite observation ids of this call or stored ids (batch:<n>/<id>) from earlier ingests. " +
       "Tag each observation with as: { role } — the role the request was sent as (unauthenticated traffic is \"anonymous\"); a role no declaration names is created as agent-created and the summary says so. roles states the analyst's roles (rank is the analyst's alone). " +
-      "claims.access states which roles a functionality is intended for; claims.verdicts records an analyst verdict on a lead (latest per rule wins). " +
+      "claims.access states which roles a functionality is intended for; claims.verdicts records an analyst verdict on a lead — ruleId is the tip's rule id exactly as closegraph_surface_query prints it ([rule: …]), latest per rule wins; one under any other id is stored but ticks nothing, and the summary names it. " +
       "scope REPLACES the target's scope rules and is echoed back; observations outside scope are still recorded but flagged. " +
       "Call closegraph_surface_report after ingest to see the discovered surface.",
     input: {
@@ -231,12 +244,12 @@ export function createSurfaceIngestTool(surface: SurfaceService): Info {
             verdicts: {
               type: "array",
               maxItems: CLAIMS_CAP,
-              description: "analyst verdicts on leads; ref as the query tool resolves it (endpoint, functionality, or a param — lands on its endpoint); latest per rule wins",
+              description: "analyst verdicts on leads; ref as the query tool resolves it (endpoint, functionality, or a param — lands on its endpoint); ruleId is the tip's rule id exactly as the query tool prints it ([rule: …]); latest per rule wins",
               items: {
                 type: "object",
                 properties: {
                   ref: { type: "string" },
-                  ruleId: { type: "string" },
+                  ruleId: { type: "string", description: "the tip's rule id exactly as closegraph_surface_query prints it: [rule: …]" },
                   outcome: { type: "string", enum: ["confirmed", "not-exploitable", "inconclusive"] },
                   note: { type: "string" },
                   evidence: { type: "array", items: { type: "string" }, minItems: 1 },

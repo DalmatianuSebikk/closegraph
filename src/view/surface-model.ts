@@ -1,9 +1,10 @@
 /**
  * Surface view model (design §7.9): the PURE state machine the /surface route drives.
  * Four screens over the five surface rpc payloads — the target picker, the outline
- * (pages › functionalities › endpoints, expand/collapse), the leads in tip order and
- * the functionality × role matrix — plus the lazy inspector, list windowing, and the
- * inputs of the prompts the route hands the agent (surface-agent.ts builds them).
+ * (pages › functionalities › endpoints as tables grouped by resource, expand/collapse
+ * down to a group), the leads in tip order and the functionality × role matrix — plus
+ * the lazy inspector, list windowing, and the inputs of the prompts the route hands the
+ * agent (surface-agent.ts builds them).
  * No OpenTUI import; the rpc is reached only through `SurfaceDeps`, and nothing is
  * ever sent to a target from here: like the sibling models it reduces payloads and
  * key events to renderable state.
@@ -37,12 +38,30 @@
  *   is tested again with that verdict in the prompt, and a node is tested by its first
  *   tip still open — the ten the inspector shows, then its own leads beyond them (`leads`
  *   is uncapped; in tip order, since the cap keeps the first ten).
- * - The list's own keys (`h`, `l`, `space`, `1`–`3`) act only while the list owns the
- *   keys. The banner's leads are the open ones (a confirmed lead is a finding), and the
- *   outline closes with the endpoints no functionality calls — the rpc's exact count.
+ * - `a` is the same pick with what the analyst adds (`additions` in the prompt's input) —
+ *   no way round the verdict rule: a confirmed lead, or no pick, gets `t`'s notice and
+ *   no prompt.
+ * - The list's own keys (`h`, `l`, `space`, `c`, `1`–`3`) act only while the list owns
+ *   the keys. The banner's leads are the open ones (a confirmed lead is a finding).
+ * - The outline reads as tables. An owner's endpoints are columns measured against each
+ *   other (method, path, role cells, then the params); where two or more sit on one
+ *   resource — the path up to its first `{…}` — they sit under a header that `space`
+ *   folds. The endpoints no functionality calls are the outline's last group: a header
+ *   with the rpc's exact count, its cards beneath, and `… +N more` if the count
+ *   exceeds them.
+ * - A tick says what was tested, and every row with a tip beneath it wears one — a
+ *   tested row and an untested one never look alike: `✓` every tip of the row carries
+ *   an answer, `~` some tested, or tested without one, tips still open, `○` tips there
+ *   and none tested yet; blank only where no tip sits. A group's and a functionality's
+ *   tick sum their rows', and a tick never takes the marker's colour: the marker is
+ *   what to look at, the tick is what was done about it.
+ * - The cards are the analyst's choice (`c`), never a layout the cursor flips into:
+ *   from 80 columns, on the outline, around the selected row inside an open page. While
+ *   they are on and undrawn, the footer says why.
  */
 import type {
   SurfaceDetailPayload,
+  SurfaceEndpointCard,
   SurfaceFunctionalityRow,
   SurfaceLead,
   SurfaceMarker,
@@ -64,13 +83,13 @@ import { columnWidthOf } from "./text-width.js";
 export type SurfaceScreen = "targets" | "outline" | "leads" | "matrix";
 
 export type SurfaceAction =
-  | "up" | "down" | "left" | "right" | "open" | "expand" | "cyclePanel" | "toggleInspector" | "palette"
-  | "screenOutline" | "screenLeads" | "screenMatrix" | "testTip" | "ops" | "refresh" | "help" | "back" | "quit";
+  | "up" | "down" | "left" | "right" | "open" | "expand" | "cyclePanel" | "toggleInspector" | "palette" | "cards"
+  | "screenOutline" | "screenLeads" | "screenMatrix" | "testTip" | "testTipWithAdds" | "ops" | "refresh" | "help" | "back" | "quit";
 
 /**
- * The surface's keys — the IDE's wherever the meaning matches. `palette`, `testTip`
- * and `quit` are the route's to act on; `dispatch` accepts them so that one keymap
- * covers the whole screen.
+ * The surface's keys — the IDE's wherever the meaning matches. `palette`, `testTip`,
+ * `testTipWithAdds` and `quit` are the route's to act on; `dispatch` accepts them so
+ * that one keymap covers the whole screen.
  */
 export const SURFACE_KEYMAP: Record<SurfaceAction, string[]> = {
   up: ["up", "k"],
@@ -82,10 +101,12 @@ export const SURFACE_KEYMAP: Record<SurfaceAction, string[]> = {
   cyclePanel: ["tab"],
   toggleInspector: ["i"],
   palette: ["p"],
+  cards: ["c"],
   screenOutline: ["1"],
   screenLeads: ["2"],
   screenMatrix: ["3"],
   testTip: ["t"],
+  testTipWithAdds: ["a"],
   ops: ["o"],
   refresh: ["r"],
   help: ["?"],
@@ -106,6 +127,8 @@ export interface SurfaceRow {
   ref?: string;
   text: string;
   marker?: SurfaceMarker;
+  /** What was tested on the row's node — or, for a group, on the nodes under it. */
+  tick?: SurfaceTick;
   /** Out of scope: recorded, never a lead to test. */
   dim?: boolean;
   /** Outline: 0 page · 1 functionality · 2 endpoint; 0 everywhere else. */
@@ -146,7 +169,7 @@ export interface SurfaceState {
   inspectorRef?: string;
   help?: { title: string; lines: string[] };
   opsOpen?: boolean;
-  /** `cards` while the outline shows an open page wide enough for its cards. */
+  /** `cards` while the cards are on (`c`), the window is wide enough and the selection sits inside an open page; `outline` otherwise — the footer says why where cards are on and still not drawn. */
   layout: "cards" | "outline";
   cards?: { page: SurfacePagePayload; selectedRef?: string };
   unavailable?: string;
@@ -167,6 +190,57 @@ export function markerColor(marker: SurfaceMarker | undefined): string {
   return IDE_THEME.text;
 }
 
+/**
+ * The tested tick: `done` — every tip was tested, each with an answer; `partial` — some were,
+ * and tips are still open (untested, or tested without an answer); `todo` — tips sit beneath
+ * the row and none was tested yet. Every row with a tip beneath it wears one of the three: a
+ * tested row and an untested one never look alike.
+ */
+export type SurfaceTick = "done" | "partial" | "todo";
+
+/** The list's marker column: the 4-wide marker, then the tick. */
+export const MARKER_W = 5;
+
+/** The tick's column: `✓` done, `~` partial, `○` to test, a space where no tip sits beneath the row. */
+export function tickGlyph(tick: SurfaceTick | undefined): string {
+  return tick === "done" ? "✓" : tick === "partial" ? "~" : tick === "todo" ? "○" : " ";
+}
+
+/** The tick's colour — a state of testing, never the marker's risk colour: answered tips are green, a partly tested node amber, an untested one muted. */
+export function tickColor(tick: SurfaceTick | undefined): string {
+  return tick === "done" ? IDE_THEME.green : tick === "partial" ? IDE_THEME.amber : tick === "todo" ? IDE_THEME.textMuted : IDE_THEME.text;
+}
+
+/** ` { tick }` only when there is one: a row never carries an undefined-valued key. */
+const ticked = (tick: SurfaceTick | undefined): { tick?: SurfaceTick } => (tick === undefined ? {} : { tick });
+
+/** What the tips beneath one row — or of a group's rows — add up to: none beneath, to test, every tip tested with an answer, or some. */
+function tickOf(rows: readonly { tips: number; tested: number; open: number }[]): SurfaceTick | undefined {
+  const total = (field: "tips" | "tested" | "open"): number => rows.reduce((n, row) => n + row[field], 0);
+  if (total("tips") === 0) return undefined;
+  return total("tested") === 0 ? "todo" : total("open") === 0 ? "done" : "partial";
+}
+
+/** The tick of a lead: a verdict that is an answer — confirmed, or not exploitable — is `done`; one that left it open is `partial`; an untested tip is to test. */
+const verdictTick = (outcome: SurfaceVerdictOutcome | undefined): SurfaceTick => (outcome === undefined ? "todo" : outcome === "inconclusive" ? "partial" : "done");
+
+const STRONGEST_FIRST: readonly SurfaceMarker[] = ["!!!", "!!", "!"];
+
+/** The strongest of some markers — a group's is its most severe member's. */
+const strongestMarker = (markers: readonly SurfaceMarker[]): SurfaceMarker => STRONGEST_FIRST.find((marker) => markers.includes(marker)) ?? "";
+
+/**
+ * The resource an endpoint sits on: its path up to the first `{…}` segment — `/users`
+ * for `/users/{id}` and for `/users/{id}/roles`. A path with no such segment is a
+ * resource of its own.
+ */
+const resourceOf = (path: string): string => path.split("/{", 1)[0]!;
+
+/** A resource group's key in the fold set: the owner it sits under, and the resource. */
+const resourceKey = (owner: string, resource: string): string => JSON.stringify([owner, resource]);
+/** The owner of the endpoints no functionality calls in that set — under no functionality, a group of their own. */
+const UNMAPPED_OWNER = "endpoints no functionality calls";
+
 /** Terminal rows the route's chrome takes before the list: the title, the banner, the footer. The route reads this one — it keeps no copy to drift. */
 export const CHROME_ROWS = 4;
 /** The inspector panel's two border rows (tui's PanelBox draws its title inside the top one). */
@@ -178,7 +252,7 @@ const INSPECTOR_BORDER_ROWS = 2;
  * clips list rows by.
  */
 const INSPECTOR_TEXT_W = INSPECTOR_W - 4;
-/** Narrowest terminal that draws the open page as cards; below it the outline list stays. */
+/** Narrowest terminal that draws the cards; below it the outline list stands in, and the footer says so. */
 const CARDS_MIN_WIDTH = 80;
 /** Evidence ids the inspector lists; the exact remainder is counted below them. */
 const EVIDENCE_SHOWN = 10;
@@ -200,19 +274,30 @@ const READ_ONLY_NOTICE = "snapshot written by a newer closegraph — upgrade";
 
 const DEFAULT_DIMS = { width: 80, height: 24 };
 
+/**
+ * Every line fits the overlay at the default 80 columns — 76, after the screen's and the
+ * overlay's padding. A longer line word-wraps inside its single row and loses its last word;
+ * a test pins the width.
+ */
 const HELP: { title: string; lines: string[] } = {
   title: "SURFACE KEYS",
   lines: [
     "[j/k] move · [enter] open in the inspector · [space] [h/l] collapse · expand",
     "[tab] list ↔ inspector · [i] inspector · [p] palette · [r] refresh",
-    "[1] outline · [2] leads · [3] matrix · [t] test the selected tip",
+    "[1] outline · [2] leads · [3] matrix · [t] test tip · [a] test + additions",
     // the matrix is the one screen without an inspector beside it (the TUI keeps its whole width for the role columns)
     "matrix: no inspector beside it · [enter] opens the row on the outline",
     "matrix: [i] shows the inspector on the outline · [tab] does nothing",
-    "[o] ops: open in Repeater · explain · custom · [esc] back · [?] help · [q] quit",
+    "[o] ops: Repeater · explain · custom · [esc] back · [?] help · [q] quit",
     "back: inspector → list · leads/matrix → outline · outline → targets",
-    "markers  !!! role gap or confirmed · !! evidence-backed tip · ! name-based tip",
-    "cells  ok · denied · ~ partial · ? = never exercised as that role, not an error",
+    "markers  !!! role gap or confirmed · !! evidence-backed · ! name-based tip",
+    // the cards are the analyst's choice: the list is the layout, and the footer says why the cards stand in
+    "cards  [c] the open page's endpoints as cards — drawn from 80 columns",
+    "ticks  ✓ every tip tested with an answer · ~ some tested, tips still open",
+    "       ○ tips there, none tested yet · blank = no tip to test",
+    "groups  endpoints by resource · last group: endpoints no functionality calls",
+    "cells  ok · denied · ~ partial · ? = never exercised as that role, no error",
+    "adds  [a] the tip's test with what you type — nothing typed, nothing sent",
     "… +N more = capped, N exact · — = nothing recorded · dim = out of scope",
   ],
 };
@@ -221,11 +306,13 @@ const HELP: { title: string; lines: string[] } = {
 type Item =
   | { kind: "target"; target: string }
   | { kind: "header" }
-  /** The outline's last row: how many endpoints no functionality calls — a count, not a node. The cursor may rest on it; nothing opens or expands. */
-  | { kind: "count" }
   | { kind: "page"; ref: string }
+  /** The outline's last group — the endpoints no functionality calls, a group and not a node — and the cap row beneath it. */
+  | { kind: "unmapped" }
   | { kind: "functionality"; ref: string; pageRef: string }
-  | { kind: "endpoint"; ref: string; pageRef: string }
+  /** Endpoints of one owner that share a resource: a fold, not a node. */
+  | { kind: "resource"; owner: string; resource: string }
+  | { kind: "endpoint"; ref: string; pageRef?: string }
   | { kind: "lead"; ref: string; lead: SurfaceLead };
 
 /** The inspector's content for the last ref it was asked for. */
@@ -259,15 +346,44 @@ interface Flight {
   detail: number;
 }
 
-/** The ref a row opens with `surfaceDetail` — absent for a target row, the matrix header and the outline's count row, which are no node. */
+/** The ref a row opens with `surfaceDetail` — absent for a target row, the matrix header, and a group of endpoints, which are no node. */
 function rowRef(item: Item | undefined): string | undefined {
-  if (item === undefined || item.kind === "target" || item.kind === "header" || item.kind === "count") return undefined;
-  return item.ref;
+  return item !== undefined && "ref" in item ? item.ref : undefined;
 }
 
 /** A row's text with the scope flag said out loud: an out-of-scope row is dimmed and says so. */
 function scoped(text: string, outOfScope: boolean): { text: string; dim?: boolean } {
   return outOfScope ? { text: `${text}${OUT_OF_SCOPE}`, dim: true } : { text };
+}
+
+const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** The method column of an endpoint table: the widest standard method, `DELETE`, `PATCH`. */
+const METHOD_W = 6;
+
+/** `<role> <cell>` per recorded role — the matrix screen's own cells, without the statuses the inspector's roles line has; `—` when no role was recorded. */
+const endpointCells = (endpoint: SurfaceEndpointCard): string =>
+  endpoint.matrix.length === 0 ? "—" : endpoint.matrix.map(({ role, cell }) => `${role} ${cell}`).join(" · ");
+
+/** The methods of one path in the order a reader expects — read before write, the rare ones last. */
+const METHOD_ORDER = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+const methodRank = (method: string): number => (METHOD_ORDER.includes(method) ? METHOD_ORDER.indexOf(method) : METHOD_ORDER.length);
+
+/** The widths of the columns a table's rows share: its path and its role cells. */
+function tableWidths(cards: readonly SurfaceEndpointCard[]): { pathW: number; cellsW: number } {
+  const widest = (texts: string[]): number => Math.max(0, ...texts.map((text) => text.length));
+  return { pathW: widest(cards.map((card) => card.path)), cellsW: widest(cards.map(endpointCells)) };
+}
+
+/** One owner's endpoints — a functionality's, or the endpoints no functionality calls — by path, then by method. */
+function endpointRows(cards: readonly SurfaceEndpointCard[]): SurfaceEndpointCard[] {
+  return [...cards].sort((a, b) => byText(a.path, b.path) || methodRank(a.method) - methodRank(b.method) || byText(a.method, b.method));
+}
+
+/** An endpoint as a table row: its method, its path, its role cells — each padded to its table's column — then its params, `—` when none is recorded. */
+function endpointText(endpoint: SurfaceEndpointCard, widths: { pathW: number; cellsW: number }): string {
+  const params = endpoint.params.length === 0 ? "—" : endpoint.params.map((p) => p.name).join(", ");
+  return `${[endpoint.method.padEnd(METHOD_W), endpoint.path.padEnd(widths.pathW), endpointCells(endpoint).padEnd(widths.cellsW)].join("  ")}  ${params}`;
 }
 
 /** ` [on <ref>]` when a tip or a verdict sits on another node than the one inspected: a functionality rolls up its endpoints', and each says which — the query tool's own convention. Nothing on the node's own. */
@@ -294,8 +410,10 @@ const testedText = (outcome: SurfaceVerdictOutcome, note: string | undefined): s
 /** `wired to (N): <ref>, <ref>` — the query tool's line for a functionality's wiring, off the payload's structured list: the explain prompt's fact (the inspector lists the wires one per line instead, each a jump). */
 const wiredToLine = (wiredTo: NonNullable<SurfaceDetailPayload["wiredTo"]>): string => `wired to (${wiredTo.length}): ${wiredTo.map((wire) => wire.ref).join(", ")}`;
 
-/** One lead or tip row as the prompt's input — the fields the two row kinds share; the subject is passed in, since a lead names it `ref` and a detail's tip `onRef`. */
-function tipInput(base: Pick<TestTipInput, "target" | "scope" | "roles" | "evidence">, tip: SurfaceLead | SurfaceTipRow, ref: string): TestTipInput {
+/**
+ * One lead or tip row as the prompt's input — the fields the two row kinds share; the subject is passed in, since a lead names it `ref` and a detail's tip `onRef`. What the analyst adds rides along when they added something.
+ */
+function tipInput(base: Pick<TestTipInput, "target" | "scope" | "roles" | "evidence">, tip: SurfaceLead | SurfaceTipRow, ref: string, additions?: string): TestTipInput {
   return {
     ...base,
     ref,
@@ -307,6 +425,7 @@ function tipInput(base: Pick<TestTipInput, "target" | "scope" | "roles" | "evide
     ...(tip.outcome === undefined ? {} : { tested: { outcome: tip.outcome, ...(tip.note === undefined ? {} : { note: tip.note }) } }),
     stateChanging: tip.stateChanging,
     needsGoAhead: tip.needsGoAhead,
+    ...(additions === undefined ? {} : { additions }),
   };
 }
 
@@ -332,8 +451,8 @@ function isOpenTip(tip: Pick<SurfaceTipRow, "outcome">): boolean {
 /** `<n> <noun>` with the noun in its singular exactly when there is one: `1 lead` · `2 leads` · `0 leads` (a known zero keeps the plural). */
 const count = (n: number, singular: string, plural: string): string => `${n} ${n === 1 ? singular : plural}`;
 
-/** The keys that act on the list — its tree and its screens. While the inspector owns the keys they change nothing: the analyst is not looking at the list. */
-const LIST_KEYS: readonly SurfaceAction[] = ["left", "right", "expand", "screenOutline", "screenLeads", "screenMatrix"];
+/** The keys that act on the list — its tree, its layout and its screens. While the inspector owns the keys they change nothing: the analyst is not looking at the list. */
+const LIST_KEYS: readonly SurfaceAction[] = ["left", "right", "expand", "cards", "screenOutline", "screenLeads", "screenMatrix"];
 
 /**
  * One inspector line soft-wrapped to the panel's text width, in terminal columns: as
@@ -393,11 +512,17 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   const pages = new Map<string, SurfacePagePayload>();
   /** Functionalities whose endpoint rows are folded away while their page is open. */
   const folded = new Set<string>();
+  /** Endpoint groups — a resource under one owner — whose rows are folded away under their header. */
+  const foldedResources = new Set<string>();
+  /** Whether the outline's last group — the endpoints no functionality calls — is open, its endpoints listed under it. */
+  let unmappedOpen = false;
   let items: Item[] = [];
   let rows: SurfaceRow[] = [];
   /** Each screen keeps its own cursor — an absolute index into that screen's rows. */
   const cursor: Record<SurfaceScreen, number> = { targets: 0, outline: 0, leads: 0, matrix: 0 };
   let panel: "list" | "inspector" = "list";
+  /** False until the analyst asks for the cards: until then the outline is the list at every width. */
+  let cardsOn = false;
   /** False until the analyst opens the inspector: until then a moved selection loads nothing. */
   let inspectorShown = false;
   let inspector: InspectorData | undefined;
@@ -442,12 +567,15 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     }
     for (const page of ov.pages) {
       const open = expandedPages.has(page.ref) ? pages.get(page.ref) : undefined;
+      // every table under the page shares one grid: the path and the role cells line up from one functionality's rows to the next's
+      const widths = open === undefined ? undefined : tableWidths(open.functionalities.flatMap((f) => f.endpoints));
       add(
         { kind: "page", ref: page.ref },
         {
           ref: page.ref,
           depth: 0,
           marker: page.marker,
+          ...ticked(tickOf([page])), // the overview's own tally of the tips beneath the page: there with the page closed, where the analyst lands
           expandable: true,
           expanded: expandedPages.has(page.ref), // open — its rows are there once the payload is (a refresh reloads it)
           ...scoped(`${page.name} — ${page.url} · ${page.functionalities} functionalities · ${page.endpoints} endpoints`, page.outOfScope),
@@ -459,22 +587,65 @@ export function createSurfaceModel(deps: SurfaceDeps) {
         const unfolded = foldable && !folded.has(fn.ref);
         add(
           { kind: "functionality", ref: fn.ref, pageRef: page.ref },
-          // what it does comes off the overview's own row: it reads the same with the page closed, before any card is on hand; `—` when nothing is recorded
-          { ref: fn.ref, depth: 1, marker: fn.marker, expandable: foldable, expanded: unfolded, ...scoped(`${fn.name} — ${fn.description ?? "—"}`, fn.outOfScope) },
+          // what it does comes off the overview's own row: it reads the same with the page closed, before any card is on hand; `—` when nothing is recorded. Its tick is that row's tally too — the same set of tips its marker reads, endpoints' included
+          { ref: fn.ref, depth: 1, marker: fn.marker, expandable: foldable, expanded: unfolded, ...ticked(tickOf([fn])), ...scoped(`${fn.name} — ${fn.description ?? "—"}`, fn.outOfScope) },
         );
         if (!unfolded || card === undefined) continue;
-        for (const endpoint of card.endpoints) {
-          const params = endpoint.params.length === 0 ? "no params" : endpoint.params.map((p) => p.name).join(", ");
-          add(
-            { kind: "endpoint", ref: endpoint.ref, pageRef: page.ref },
-            { ref: endpoint.ref, depth: 2, marker: endpoint.marker, ...scoped(`${endpoint.method} ${endpoint.path} — ${params} — ${endpoint.roles}`, endpoint.outOfScope) },
-          );
-        }
+        addEndpoints({ ref: fn.ref, pageRef: page.ref }, card.endpoints, 2, widths);
       }
     }
-    // the endpoints no functionality calls are on none of the rows above: the rpc's exact count closes the outline — a known zero prints no line
-    const unmapped = ov.counts.unmappedEndpoints;
-    if (unmapped > 0) add({ kind: "count" }, { text: `+${count(unmapped, "endpoint", "endpoints")} no functionality calls`, depth: 0, dim: true });
+    // the endpoints no functionality calls are on none of the rows above: they close the outline as a group of their own — a known zero prints no line
+    const n = ov.counts.unmappedEndpoints;
+    if (n > 0) {
+      add({ kind: "unmapped" }, { depth: 0, ...groupRow(`${count(n, "endpoint", "endpoints")} no functionality calls`, ov.unmapped, unmappedOpen) });
+      if (unmappedOpen) {
+        addEndpoints({ ref: UNMAPPED_OWNER }, ov.unmapped, 1);
+        // the rpc lists them all; a count over the cards on hand still says so — the cap's own idiom
+        const hidden = n - ov.unmapped.length;
+        if (hidden > 0) add({ kind: "unmapped" }, { text: `… +${hidden} more`, depth: 1, dim: true });
+      }
+    }
+  }
+
+  /**
+   * A group's row — a resource's, or the endpoints no functionality calls: its text,
+   * then how many tips its endpoints carry and how many are open (nothing when there
+   * are none); the strongest marker of its members, and the tick of their testing
+   * summed. A fold: `space` lists or hides what sits under it.
+   */
+  function groupRow(text: string, cards: readonly SurfaceEndpointCard[], expanded: boolean): Omit<SurfaceRow, "depth"> {
+    const tips = cards.reduce((n, card) => n + card.tips, 0);
+    return {
+      text: `${text}${tips > 0 ? ` · ${count(tips, "tip", "tips")} · ${cards.reduce((n, card) => n + card.open, 0)} open` : ""}`,
+      marker: strongestMarker(cards.map((card) => card.marker)),
+      ...ticked(tickOf(cards)),
+      expandable: true,
+      expanded,
+    };
+  }
+
+  /**
+   * One owner's endpoints — a functionality's, or the endpoints no functionality calls —
+   * as rows at `depth`: a table by path then method. Those on one resource (`resourceOf`)
+   * are two or more: a header row says how many and sums their tips, and `space` folds
+   * its rows away under it. A header and its rows start at the same column; a resource
+   * with one endpoint is a plain row.
+   */
+  function addEndpoints(owner: { ref: string; pageRef?: string }, cards: readonly SurfaceEndpointCard[], depth: number, widths: { pathW: number; cellsW: number } = tableWidths(cards)): void {
+    const groups = new Map<string, SurfaceEndpointCard[]>();
+    for (const card of endpointRows(cards)) groups.set(resourceOf(card.path), [...(groups.get(resourceOf(card.path)) ?? []), card]);
+    for (const [resource, group] of groups) {
+      const key = resourceKey(owner.ref, resource);
+      const open = !foldedResources.has(key);
+      if (group.length > 1) add({ kind: "resource", owner: owner.ref, resource }, { depth, ...groupRow(`${resource} · ${count(group.length, "endpoint", "endpoints")}`, group, open) });
+      if (!open) continue;
+      for (const card of group) {
+        add(
+          { kind: "endpoint", ref: card.ref, ...(owner.pageRef === undefined ? {} : { pageRef: owner.pageRef }) },
+          { ref: card.ref, depth, marker: card.marker, ...ticked(tickOf([card])), ...scoped(endpointText(card, widths), card.outOfScope) },
+        );
+      }
+    }
   }
 
   /** The leads exactly as the payload lists them — tip order, never re-sorted, never capped here (the list windows). A row says what testing it asks of the analyst — a state-changing request, a technique that needs a go-ahead — and prints a verdict, as the inspector's verdict lines word it. The marker stays the row's own: the list draws it in its 4-wide column. */
@@ -482,7 +653,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     for (const lead of ov.leads) {
       const flags = `${lead.stateChanging ? " (state-changing)" : ""}${lead.needsGoAhead ? " (needs go-ahead)" : ""}`;
       const tested = lead.outcome === undefined ? "" : ` [${testedText(lead.outcome, lead.note)}]`;
-      add({ kind: "lead", ref: lead.ref, lead }, { ref: lead.ref, depth: 0, marker: lead.marker, text: `${lead.ref} — ${lead.technique} (${lead.ruleId})${flags}${tested}` });
+      add({ kind: "lead", ref: lead.ref, lead }, { ref: lead.ref, depth: 0, marker: lead.marker, ...ticked(verdictTick(lead.outcome)), text: `${lead.ref} — ${lead.technique} (${lead.ruleId})${flags}${tested}` });
     }
   }
 
@@ -552,17 +723,30 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return Math.max(0, Math.min(value, lineCount - height));
   }
 
-  /** The open page as cards: only on the outline, only from 80 columns, and only while the cursor is on a row INSIDE an open page — on the page's own row no card would be the selection. */
+  /**
+   * The open page as cards: only when the analyst asked for them (`c`), only on the
+   * outline, only from 80 columns, and only while the cursor is on a row INSIDE an
+   * open page — on the page's own row no card would be the selection. `cardsNotice`
+   * says why the list stands in wherever they are on and this is not.
+   */
   function cardsState(): SurfaceState["cards"] {
+    if (!cardsOn || screen !== "outline" || dims.width < CARDS_MIN_WIDTH) return undefined;
     const item = selectedItem();
-    if (screen !== "outline" || dims.width < CARDS_MIN_WIDTH || item === undefined || (item.kind !== "functionality" && item.kind !== "endpoint")) {
-      return undefined;
-    }
-    const page = expandedPages.has(item.pageRef) ? pages.get(item.pageRef) : undefined;
+    // a row that sits in no open page — a closed page's, the endpoints no functionality calls, the page's own — has the list for its layout
+    if (item === undefined || !("pageRef" in item) || item.pageRef === undefined || !expandedPages.has(item.pageRef)) return undefined;
+    const page = pages.get(item.pageRef);
     return page === undefined ? undefined : { page, selectedRef: item.ref };
   }
 
-  /** The inspector, in reading order: the node's facts, its wiring (a functionality's), who reached it, its access claim, its tips with the exact remainder counted, the verdicts, the evidence likewise, and the scope flag. */
+  /** Why the outline is the list although the cards are on: the window is too narrow for them, or the selection sits in no open page. Nothing on another screen, which never asked for them. */
+  function cardsNotice(): string | undefined {
+    if (!cardsOn || screen !== "outline" || cardsState() !== undefined) return undefined;
+    return dims.width < CARDS_MIN_WIDTH
+      ? `cards on — they need ${CARDS_MIN_WIDTH} columns, this window has ${dims.width}`
+      : "cards on — open a page and move onto a row inside it";
+  }
+
+  /** The inspector, in reading order: the node's facts, its wiring (a functionality's), who reached it, its access claim, its tips with the exact remainder counted, the verdicts under no tip (each with the rule it was posted under), the evidence likewise, and the scope flag. */
   function detailLines(d: SurfaceDetailPayload): InspectorLine[] {
     const lines: InspectorLine[] = d.facts.map((text) => ({ text }));
     // one line per wire, each carrying its ref — a row of the outline, so the line says `jump`: the route lands the selection on it instead of opening a node
@@ -577,8 +761,10 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     for (const tip of d.tips.shown) lines.push({ text: inspectorTipText(tip, d.ref), ref: tip.onRef });
     const hiddenTips = d.tips.total - d.tips.shown.length;
     if (hiddenTips > 0) lines.push({ text: `  … +${hiddenTips} more`, dim: true });
+    // only the verdicts under no tip reach a detail (the rpc's own cut): said as such, each under the rule it was posted with — it ticks nothing until it is posted again under a tip's rule
+    if (d.verdicts.length > 0) lines.push({ text: `verdicts under no tip (${d.verdicts.length})` });
     for (const verdict of d.verdicts) {
-      lines.push({ text: `${testedText(verdict.outcome, verdict.note)}${onSuffix(verdict.onRef, d.ref)}`, ref: verdict.onRef });
+      lines.push({ text: `${verdict.ruleId} — ${testedText(verdict.outcome, verdict.note)}${onSuffix(verdict.onRef, d.ref)}`, ref: verdict.onRef });
     }
     lines.push({ text: `evidence (${d.evidence.total})` });
     const ids = d.evidence.ids.slice(0, EVIDENCE_SHOWN);
@@ -622,11 +808,17 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return screen === "outline" ? `closegraph · ${target}` : `closegraph · ${target} · ${screen}`;
   }
 
-  /** The header's counts line, the same on a target's three screens. Its leads are the ones still open (untested, or tested without an answer): a confirmed one is a finding, not a lead to test — the rpc's own `openLeads` still counts those. */
+  /**
+   * The header's counts line, the same on a target's three screens. Its leads are the ones
+   * still open (untested, or tested without an answer): a confirmed one is a finding, not a
+   * lead to test — the rpc's own `openLeads` still counts those. Tested is every tip the open
+   * ones leave: each of them carries an answer.
+   */
   function bannerText(): string {
     if (overview === undefined) return "";
     const c = overview.counts;
-    return `${count(c.roles, "role", "roles")} · ${count(c.functionalities, "functionality", "functionalities")} · ${count(c.endpoints, "endpoint", "endpoints")} · ${count(overview.leads.filter(isOpenTip).length, "open lead", "open leads")}`;
+    const open = overview.leads.filter(isOpenTip).length;
+    return `${count(c.roles, "role", "roles")} · ${count(c.functionalities, "functionality", "functionalities")} · ${count(c.endpoints, "endpoint", "endpoints")} · ${count(c.tips, "tip", "tips")}: ${c.tips - open} tested · ${count(open, "open", "open")}`;
   }
 
   /** Counts a load as in flight until it settles. The loads never reject, so this has no failure path. */
@@ -679,6 +871,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     loadingPages.clear();
     pages.clear();
     folded.clear();
+    foldedResources.clear();
+    unmappedOpen = false;
     inspector = undefined;
     panel = "list";
     helpOpen = false;
@@ -707,6 +901,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     loadingPages.clear();
     pages.clear();
     folded.clear();
+    foldedResources.clear();
+    unmappedOpen = false;
     inspector = undefined;
     panel = "list";
     helpOpen = false;
@@ -726,6 +922,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     if (!keep) {
       expandedPages.clear();
       folded.clear();
+      foldedResources.clear();
+      unmappedOpen = false;
       cursor.outline = 0;
       cursor.leads = 0;
       cursor.matrix = 0;
@@ -861,6 +1059,18 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       }
       return;
     }
+    if (item.kind === "unmapped") {
+      unmappedOpen = expand;
+      rebuild();
+      return;
+    }
+    if (item.kind === "resource") {
+      const key = resourceKey(item.owner, item.resource);
+      if (expand) foldedResources.delete(key);
+      else foldedResources.add(key);
+      rebuild();
+      return;
+    }
     if (item.kind !== "functionality" || !expandedPages.has(item.pageRef)) return;
     const hasEndpoints = pages.get(item.pageRef)?.functionalities.some((f) => f.ref === item.ref && f.endpoints.length > 0) === true;
     if (!hasEndpoints) return;
@@ -872,6 +1082,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   /** Whether `expand` (space) on this row would close it. */
   function isExpanded(item: Item | undefined): boolean {
     if (item?.kind === "page") return expandedPages.has(item.ref);
+    if (item?.kind === "unmapped") return unmappedOpen;
+    if (item?.kind === "resource") return !foldedResources.has(resourceKey(item.owner, item.resource));
     return item?.kind === "functionality" && expandedPages.has(item.pageRef) && !folded.has(item.ref);
   }
 
@@ -1034,6 +1246,9 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       case "toggleInspector":
         toggleInspector();
         break;
+      case "cards":
+        cardsOn = !cardsOn; // what that draws — or why it cannot — is on screen the same moment: the cards, or the footer's reason
+        break;
       case "screenOutline":
         showScreen("outline");
         break;
@@ -1055,7 +1270,8 @@ export function createSurfaceModel(deps: SurfaceDeps) {
       case "back":
         back();
         break;
-      case "testTip": {
+      case "testTip":
+      case "testTipWithAdds": {
         // the route injects testTipPrompt(); the footer says why a `t` has nothing to inject — a confirmed lead says it was tested, no pick says how to get one
         const pick = testPick();
         if (pick === undefined) notice = noTipNotice();
@@ -1086,9 +1302,10 @@ export function createSurfaceModel(deps: SurfaceDeps) {
    * node's own leads its cap left out — `overview.leads` is uncapped, and they
    * follow the shown ones in tip order. `undefined` when there is nothing to test
    * (no detail on hand, or no tip still open) — and an out-of-scope node is never
-   * a test, whatever its payload says.
+   * a test, whatever its payload says. `additions` is what the analyst adds to the
+   * test (`a`): it rides inside the prompt, under the tip's facts.
    */
-  function testPick(): TestPick | undefined {
+  function testPick(additions?: string): TestPick | undefined {
     const f = focus();
     if (overview === undefined || f === undefined || f.detail?.outOfScope === true) return undefined;
     // a lead row and a detail's tip row carry no observation ids, and a tip's evidence is never padded with its node's: the prompt cites none.
@@ -1096,7 +1313,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     const base = { target: overview.target, scope: overview.scope.map(scopeRuleLine), roles: overview.roles.map((role) => role.name), evidence: [] };
     const picked = f.lead;
     if (picked !== undefined) {
-      return picked.outcome === "confirmed" ? { notice: testedText(picked.outcome, picked.note) } : { prompt: buildTestTipPrompt(tipInput(base, picked, picked.ref)) };
+      return picked.outcome === "confirmed" ? { notice: testedText(picked.outcome, picked.note) } : { prompt: buildTestTipPrompt(tipInput(base, picked, picked.ref, additions)) };
     }
     if (f.detail === undefined) return undefined;
     // a candidate and its subject: a detail's tip names it `onRef`, a lead `ref`
@@ -1105,7 +1322,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     const beyond = overview.leads.filter((lead) => lead.ref === f.ref && !shownRules.has(lead.ruleId)).map((tip) => ({ tip, ref: tip.ref }));
     const pick = [...shown, ...beyond].find(({ tip }) => isOpenTip(tip));
     // the tip's own node — the endpoint, never a functionality that rolls it up
-    return pick === undefined ? undefined : { prompt: buildTestTipPrompt(tipInput(base, pick.tip, pick.ref)) };
+    return pick === undefined ? undefined : { prompt: buildTestTipPrompt(tipInput(base, pick.tip, pick.ref, additions)) };
   }
 
   /**
@@ -1121,9 +1338,9 @@ export function createSurfaceModel(deps: SurfaceDeps) {
     return `no tip selected — i inspector · ${count(overview?.leads.filter(isOpenTip).length ?? 0, "lead", "leads")}`;
   }
 
-  /** The prompt `t` injects — `undefined` when there is none; `dispatch("testTip")` put the reason in the footer. */
-  function testTipPrompt(): string | undefined {
-    const pick = testPick();
+  /** The prompt `t` injects — `undefined` when there is none; `dispatch("testTip")` put the reason in the footer. With `additions`, the prompt `a` injects: the same pick, carrying what the analyst added. */
+  function testTipPrompt(additions?: string): string | undefined {
+    const pick = testPick(additions);
     return pick !== undefined && "prompt" in pick ? pick.prompt : undefined;
   }
 
@@ -1165,14 +1382,16 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   }
 
   /**
-   * The footer line: the last action's miss, or — while there is none — why a
-   * read-only target shows nothing. Its rows are empty only because this version
-   * cannot read the snapshot, so the bare `0 roles · 0 functionalities …` banner
-   * never stands without that said, for as long as the overview is on screen.
+   * The footer line: the last action's miss, or — while there is none — why the
+   * screen shows less than was asked for, for as long as that lasts: a read-only
+   * target's rows are empty only because this version cannot read the snapshot, so
+   * the bare `0 roles · 0 functionalities …` banner never stands without that said;
+   * and the cards the analyst turned on are not drawn, so the list says why it stands in.
    */
   function noticeText(): string | undefined {
     if (notice !== undefined) return notice;
-    return overview?.readOnly === true ? READ_ONLY_NOTICE : undefined;
+    if (overview?.readOnly === true) return READ_ONLY_NOTICE;
+    return cardsNotice();
   }
 
   /** The whole screen, derived on demand — nothing below is stored twice: the window, the layout and the inspector's scroll all follow the size and the cursor. */
@@ -1215,7 +1434,7 @@ export function createSurfaceModel(deps: SurfaceDeps) {
   return {
     state,
 
-    /** A resize re-windows, may flip the layout, and brings a scroll stored for the panel's old height back inside the content; nothing is fetched again. */
+    /** A resize re-windows, may leave the cards undrawable (the list returns, and the footer says why), and brings a scroll stored for the panel's old height back inside the content; nothing is fetched again. */
     resize(next: { width: number; height: number }): void {
       dims = { ...next };
       inspScroll = clampScroll(inspScroll, inspectorLines().length, inspectorHeight());

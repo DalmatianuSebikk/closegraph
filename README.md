@@ -26,31 +26,68 @@ change it, and where the risky spots are — without hallucinated answers.
 | `closegraph_report` (tool) | One-call overview: counts, resolution rate, top fan-in hubs, entry points |
 | `closegraph_surface_*` (tools) + `/surface` (TUI) | **Black-box attack surface**: ingest RAW observations (puppeteer/burp) → pages, functionalities, endpoints, params, cookies, auth evidence, **roles** — query + report, **tips** (leads to verify, never confirmed bugs), **TUI map** (`/surface <target>`), scope-aware |
 
-`/surface app.example.com` — or "Open CodeGraph Surface" in the command palette —
-maps one observed target; a bare `/surface` opens it straight away when
-exactly one target is recorded (the picker is for none or several). `1`
-outline (pages › functionalities › endpoints, ending with a count of the
-endpoints no functionality calls when there are any), `2` leads (role gaps
-and tips, confirmed and gaps first), `3` matrix (functionality × role: `ok` ·
-`denied` · `~` partial · `?` never exercised as that role), and an inspector
-(`i`, not on the matrix) with each node's facts, tips and verdicts — a
-functionality's wiring and access claim too; long lines wrap, and a click on
-a `wired to` line jumps to that functionality. `t` hands the selected tip to
-your agent as a prompt — the plugin sends nothing itself — and never re-tests
-a lead that was confirmed. `o` opens the ops menu: open in Repeater (an
-endpoint), explain — the node's facts and tips are loaded into the prompt
-first — or a custom ask. `p` jumps to a node and says `… +N more` when more
-than 20 match. `?` lists the keys and the markers. On the outline, with the
-cursor on a functionality or endpoint row inside an open page, a wide window
-draws that page as cards — functionality cards beside their endpoint cards,
-calls arrows between, an `[auth]` chip on an endpoint card that requires auth
-(on the page's own row the list is drawn). That layout starts at 80 columns;
-the endpoint cards need 119 with the inspector open; below that they are
-dropped, and the screen says how many. Surface snapshots are format v2 (an
-older one is converted in memory when it is read, and saved as v2 at the next
-save); one written by a newer closegraph opens read-only with the notice
-`snapshot written by a newer closegraph — upgrade` and no data — upgrade
-rather than re-ingest.
+### Surface TUI
+
+`/surface app.example.com` — or **Open CodeGraph Surface** in the command
+palette — maps one observed target. A bare `/surface` opens it straight away
+when exactly one target is recorded; with none or several, the picker lists
+them (`j`/`k` move, `enter` opens, `r` refreshes, `q` quits).
+
+| Key | Screen or action | What it does |
+|---|---|---|
+| `1` | **Outline** | Pages › functionalities › endpoints. Endpoints sit in tables — method, path, role cells, params — grouped by resource (the path up to its first `{…}`); the endpoints no functionality calls close the outline as a group of their own. |
+| `2` | **Leads** | The tips to test: confirmed first, then role gaps, then the rest. A lead closed as not exploitable leaves this screen. |
+| `3` | **Matrix** | Functionality × role: who reaches what, who is refused, who was never tried. |
+| `i` | **Inspector** | The selected node's facts, tips and verdicts — a functionality's wiring and access claim too. Long lines wrap; a click on a `wired to` line jumps to that functionality. |
+| `t` | **Test tip** | Hands the selected tip to your agent as a prompt — the plugin sends nothing itself. A lead that was confirmed is never re-tested. |
+| `a` | **Test tip + additions** | The same tip, but it asks for your additions first. Each line rides in the prompt as typed, under the facts and above the rules, which still bound the test. Nothing typed sends nothing. |
+| `o` | **Ops menu** | `r` open in Repeater — an endpoint; a tab is created, nothing is sent · `e` explain this node — its facts and tips are loaded into the prompt first · `c` ask the agent something else about it. |
+| `p` | **Jump palette** | Jumps to a node; says `… +N more` when more than 20 match. |
+| `c` | **Cards** | Draws the open page as cards instead of the list — see below. |
+| `j` `k` `↑` `↓` | Move | Up and down the rows. |
+| `space` `h` `l` `←` `→` | Fold | Collapse and expand a page, a resource group, a functionality, or the endpoints no functionality calls. |
+| `enter` | Open | The selected row in the inspector. |
+| `tab` | Switch | List ↔ inspector. |
+| `r` | Refresh | Reloads the target, verdicts your agent posted since included. |
+| `?` | Help | The keys, the markers and the ticks. |
+| `esc` | Back | Inspector → list → previous screen → targets. |
+| `q` | Quit | Leaves the screen. |
+
+**Legend** — every row carries a marker (what to look at) and a tick (what was
+done about it):
+
+| Symbol | Column | Meaning |
+|---|---|---|
+| `!!!` | marker | role gap, or confirmed |
+| `!!` | marker | evidence-backed tip |
+| `!` | marker | name-based tip |
+| `✓` | tick | every tip beneath the row was tested with an answer |
+| `~` | tick | some tested, or tested without an answer — tips still open |
+| `○` | tick | tips beneath the row, none tested yet |
+| (blank) | tick | no tip beneath the row |
+| `ok` | matrix cell | the role reached it |
+| `denied` | matrix cell | the role was refused |
+| `~` | matrix cell | partial — the observations disagree |
+| `?` | matrix cell | never exercised as that role, not an error |
+| `… +N more` | list | capped, N exact |
+| `—` | anywhere | nothing recorded |
+| dim | row | out of scope |
+
+The banner counts the target's tips the same way (`288 tips: 38 tested · 250
+open`).
+
+**Cards** (`c`) draw the open page as functionality cards beside their
+endpoint cards, calls arrows between, and an `[auth]` chip on an endpoint card
+that requires auth. They need 80 columns and the cursor on a functionality or
+endpoint row inside an open page; until then the footer says why the list
+stands in. The endpoint cards need 119 columns with the inspector open; below
+that they are dropped, and the screen says how many.
+
+**Snapshots** are format v2 — an older one is converted in memory when it is
+read, and saved as v2 at the next save. One written by a newer closegraph
+opens read-only with the notice
+`snapshot written by a newer closegraph — upgrade` and no data: upgrade rather
+than re-ingest.
 
 Everything the graph says is **deterministic** — parsed with ts-morph's type
 checker, not guessed by a model. Stale graph? It tells you.
@@ -91,7 +128,7 @@ bun run src/cli.ts <repo> hook uninstall
 ## Numbers
 
 - **81.2%** of intra-project call sites resolved on a real repo (excalidraw) — measured, not vibes
-- **1118** tests green · five languages indexed — TypeScript unchanged, plus Python/PHP/bash/Go packs (Go: per-pack resolver hook, 77.9% call resolution measured on testify) · snapshot reuse + staleness detection · single-flight indexing
+- **1144** tests green · five languages indexed — TypeScript unchanged, plus Python/PHP/bash/Go packs (Go: per-pack resolver hook, 77.9% call resolution measured on testify) · snapshot reuse + staleness detection · single-flight indexing
 
 ## Risk colors (v1 — structural, honest)
 

@@ -1,7 +1,7 @@
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { TextAttributes } from "@opentui/core"
 import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createSignal, onMount, type JSX } from "solid-js"
+import { Show, createEffect, createSignal, onMount, type JSX } from "solid-js"
 import { createFileMapModel, RISK_SHADING, type FileMapState } from "../src/view/file-map-model.js"
 import { createSymbolViewModel, SYMBOL_VIEW_KEYMAP, type SymbolViewState } from "../src/view/symbol-view-model.js"
 import { createDetailModel, DETAIL_KEYMAP, type DetailState } from "../src/view/detail-model.js"
@@ -36,13 +36,17 @@ import {
   CHROME_ROWS,
   createSurfaceModel,
   markerColor,
+  MARKER_W,
   SURFACE_KEYMAP,
   targetMiss,
+  tickColor,
+  tickGlyph,
   type SurfaceAction,
   type SurfaceRow,
   type SurfaceState,
 } from "../src/view/surface-model.js"
 import { remainder } from "../src/view/surface-agent.js"
+import { SurfaceWorkspace } from "./surface-workspace.js"
 import { parseEndpointRef } from "../src/surface/types.js"
 import type {
   FilesPayload,
@@ -59,6 +63,7 @@ import type {
   SurfaceDetailPayload,
   SurfacePalettePayload,
   SurfaceNotFoundPayload,
+  SurfaceWorkspaceResult,
 } from "../rpc/index.js"
 import type { SourceWindowState } from "../src/view/source-window-model.js"
 
@@ -2238,21 +2243,22 @@ function surfaceRowText(row: SurfaceRow, selected: boolean): string {
 
 /**
  * How many terminal columns the widest row on screen keeps beyond a list `width` columns wide
- * — the marker column's four included. The route clips every row to that width, so it is
- * exactly what is not drawn. Zero when every row fits, and under the card canvas, whose rows
- * are the composer's and fit the column: the route then says nothing.
+ * — the marker column's `MARKER_W` included (the marker, then the tick). The route clips
+ * every row to that width, so it is exactly what is not drawn. Zero when every row fits,
+ * and under the card canvas, whose rows are the composer's and fit the column: the route
+ * then says nothing.
  */
 export function surfaceHiddenColumns(s: SurfaceState, width: number): number {
   if (s.layout === "cards") return 0
   let widest = 0
   s.rows.forEach((row, i) => {
-    widest = Math.max(widest, 4 + columnWidthOf(surfaceRowText(row, s.windowOffset + i === s.selected)))
+    widest = Math.max(widest, MARKER_W + columnWidthOf(surfaceRowText(row, s.windowOffset + i === s.selected)))
   })
   return Math.max(0, widest - width)
 }
 
 const PICKER_HINT = "↑/↓ or j/k move · enter open target · r refresh · ? help · q quit"
-const TARGET_HINT = "t test tip · o ops · i inspector · p palette · 1/2/3 screens · ? help · esc back"
+const TARGET_HINT = "t test tip · a add to test · o ops · i inspector · c cards · ? help · esc back"
 
 /**
  * The two lines under the list: the model's own notice (a miss, or why a read-only target shows
@@ -2407,13 +2413,13 @@ export function surfaceCanvasAnchor(canvas: { rows: IdeSegment[][]; height: numb
 /**
  * The `surface` route (design §7.9): one observed target's attack surface — the target picker,
  * the outline / leads / matrix screens, the inspector, the wide card canvas — and the bridge to
- * the analyst's agent (`t` test tip, `o` ops). `/surface <target>` deep-links a target; without
+ * the analyst's agent (`t` test tip, `a` test it with what the analyst adds, `o` ops). `/surface <target>` deep-links a target; without
  * one the picker opens.
  *
- * - One keyboard handler, one precedence: the host's dialog (while a custom ask is typed) →
+ * - One keyboard handler, one precedence: the host's dialog (while a custom ask or a tip's additions are typed) →
  *   the palette overlay → help → the ops menu → `SURFACE_KEYMAP` through `dispatch`. The model's
  *   own rule is that help and the ops menu own every key while they are open; here they swallow them.
- * - The route acts itself on the three actions the model only lists: `palette`, `testTip`, `quit`.
+ * - The route acts itself on the actions the model only lists: `palette`, `testTip`, `testTipWithAdds`, `quit`.
  * - Every action repaints at once, and again when the loads it may have started have landed
  *   (`whenSettled` resolves at once when it started none).
  * - The palette opens only with a target open — its rpc needs one — and `open` is never
@@ -2449,7 +2455,7 @@ export function SurfaceRoute(props: { target?: string }) {
     search: paletteTotal.track((prefix, limit) => surfacePaletteViaRpc(client, model().state().target ?? "")(prefix, limit)),
   })
   const [paletteState, setPaletteState] = createSignal<PaletteState>(palette.state())
-  // true while the host's dialog takes a custom ask: nothing beneath acts on what is typed into it
+  // true while the host's dialog takes a custom ask, or what the analyst adds to a tip: nothing beneath acts on what is typed into it
   const [asking, setAsking] = createSignal(false)
   const dims = useTerminalDimensions()
 
@@ -2526,6 +2532,31 @@ export function SurfaceRoute(props: { target?: string }) {
     }
   }
 
+  /**
+   * The pick `t` would test, with what the analyst adds: the host's dialog takes the text, and
+   * the tip's prompt carries it under `The analyst adds:` — the model builds it, rules and all.
+   * An empty answer injects nothing (the analyst asked for nothing), and the dialog owns the
+   * keys until it closes.
+   */
+  async function testTipWithAdds(): Promise<void> {
+    setAsking(true)
+    try {
+      const focusLine = surfaceOps(model().state())?.focusLine
+      const answer = await context.ui.dialog.prompt({
+        title: "Test the tip — with what you add",
+        ...(focusLine !== undefined ? { description: focusLine } : {}),
+        placeholder: "what else to test — enter sends the tip with it · esc cancels",
+      })
+      const additions = answer?.trim() ?? ""
+      const prompt = additions === "" ? undefined : model().testTipPrompt(additions)
+      if (prompt !== undefined) void runAskAgent(context, prompt)
+    } catch (err) {
+      console.log(`[closegraph] test-tip prompt input failed: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setAsking(false)
+    }
+  }
+
   /** A pick in the ops menu: every pick closes the overlay first. Repeater's prompt names the request by ref and is injected as it stands; explain's is built from the node's detail, and waits for it when the menu's own load is still in flight (`surfaceExplainOrWait`). */
   function pickOp(id: SurfaceOp): void {
     const focusLine = surfaceOps(model().state())?.focusLine
@@ -2546,8 +2577,10 @@ export function SurfaceRoute(props: { target?: string }) {
   // One keyboard handler with the one precedence above; every branch resolves through
   // actionFor() over the KEYMAP constants, and a consumed key prevents the host's double-act.
   useKeyboard((key) => {
-    // the host's dialog has the keys while a custom ask is typed
+    // the host's dialog has the keys while a custom ask, or a tip's additions, is typed
     if (asking()) return
+    // The mounted native workspace owns local keys; this handler remains the target picker's.
+    if (state().target !== undefined) return
 
     // palette overlay first (the graph routes' branch shape)
     if (palette.state().open) {
@@ -2644,6 +2677,12 @@ export function SurfaceRoute(props: { target?: string }) {
         if (prompt !== undefined) void runAskAgent(context, prompt)
         break
       }
+      case "testTipWithAdds": {
+        // the pick `t` would test, plus what the analyst types — and `t`'s footer line when there is none
+        act("testTip")
+        if (model().testTipPrompt() !== undefined) void testTipWithAdds()
+        break
+      }
       case "quit":
         context.ui.router.navigate(quitDestination(context.data.session.list(), context.location?.directory))
         break
@@ -2712,11 +2751,12 @@ export function SurfaceRoute(props: { target?: string }) {
 
   /**
    * The list, `width` columns wide: the screen's rows, or — when the model lays the open page
-   * out as cards (a wide terminal, the cursor inside an open page) — that canvas, windowed to
-   * the body around the selected card. Both are clipped to the column here: a row's text is cut
-   * to the column less its marker column, so what a row keeps beyond it is exactly what
-   * `surfaceHiddenColumns` counts. Below both card columns the composer drops the endpoint
-   * cards and counts them, and the count is said in the column's last row.
+   * out as cards (the analyst asked with `c`, a wide terminal, the cursor inside an open page)
+   * — that canvas, windowed to the body around the selected card. Both are clipped to the
+   * column here: a row is its marker column (the marker, then the tick) and a text cell cut
+   * to what is left, so what a row keeps beyond it is exactly what `surfaceHiddenColumns`
+   * counts. Below both card columns the composer drops the endpoint cards and counts them,
+   * and the count is said in the column's last row.
    */
   const ListColumn = (listProps: { s: SurfaceState; width: number }) => {
     const s = listProps.s
@@ -2731,8 +2771,11 @@ export function SurfaceRoute(props: { target?: string }) {
                 <text width={4} height={1} flexShrink={0} fg={selected ? "black" : row.dim === true ? IDE_THEME.textMuted : markerColor(row.marker)}>
                   {(row.marker ?? "").padEnd(4) /* the family's 4-wide marker column, as the cards' titles: `!!! x` · `!   x` */}
                 </text>
+                <text width={1} height={1} flexShrink={0} fg={selected ? "black" : row.dim === true ? IDE_THEME.textMuted : tickColor(row.tick)}>
+                  {tickGlyph(row.tick) /* the tested tick, in its own colour: a state of testing, never the marker's risk */}
+                </text>
                 <text height={1} flexShrink={0} fg={fg}>
-                  {clipColumns(surfaceRowText(row, selected), Math.max(1, listProps.width - 4))}
+                  {clipColumns(surfaceRowText(row, selected), Math.max(1, listProps.width - MARKER_W))}
                 </text>
               </box>
             )
@@ -2760,9 +2803,9 @@ export function SurfaceRoute(props: { target?: string }) {
     )
   }
 
-  // Signals are read INSIDE the JSX expression so every branch re-renders (D2/D3), and the view
-  // choice is ONE opaque IIFE — the transform decomposes bare nested ternaries.
+  // Key the workspace by target, not picker snapshots/dimensions: a resize must not remount it.
   return (
+    <Show when={state().target} keyed fallback={
     <box flexDirection="column" width="100%" height="100%" paddingLeft={1} paddingRight={1}>
       {(() => {
         if (paletteState().open)
@@ -2819,6 +2862,21 @@ export function SurfaceRoute(props: { target?: string }) {
         )
       })()}
     </box>
+    }>
+      {(target) => <SurfaceWorkspace
+        target={target}
+        load={async (revision) => {
+          try {
+            return await callRpc<SurfaceWorkspaceResult>(client, "surfaceWorkspace", { target, ...(revision ? { revision } : {}) })
+          } catch (err) { return unavailable(err) }
+        }}
+        onTargets={() => run(() => model().dispatch("back"))}
+        onQuit={() => context.ui.router.navigate(quitDestination(context.data.session.list(), context.location?.directory))}
+        onPrompt={(prompt) => { void runAskAgent(context, prompt) }}
+        dialog={context.ui.dialog}
+        copy={(text) => typeof context.renderer.copyToClipboardOSC52 === "function" && context.renderer.copyToClipboardOSC52(text)}
+      />}
+    </Show>
   )
 }
 

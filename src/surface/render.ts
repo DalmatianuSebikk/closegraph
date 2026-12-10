@@ -109,14 +109,19 @@ export function markerColumn(tip: Tip): string {
 }
 
 /**
- * `!!  try XSS — <why> → <try> (CWE-79) [tested: inconclusive — <note>]` — a
- * tip's marker, its technique, what it rests on, what to attempt, its CWE,
- * and the verdict stored for it when the analyst posted one.
+ * `!!  try XSS — <why> → <try> (CWE-79) [rule: xss-reflected-html] [tested: inconclusive — <note>]`
+ * — a tip's marker, its technique, what it rests on, what to attempt, its
+ * CWE, the rule a verdict must name to land on it, and the verdict stored
+ * for it when the analyst posted one.
+ *
+ * The rule id is printed on every tip because it is the only key a verdict
+ * has: `claims.verdicts[].ruleId` must equal it for the verdict to tick this
+ * tip. An agent reading these lines has no other way to learn it.
  */
 export function tipLine(tip: Tip): string {
   const cwe = tip.cwe === undefined ? "" : ` (${tip.cwe})`;
   const tested = tip.verdict === undefined ? "" : ` [tested: ${testedText(tip.verdict)}]`;
-  return `${markerColumn(tip)} ${tip.technique} — ${tip.why} → ${tip.try}${cwe}${tested}`;
+  return `${markerColumn(tip)} ${tip.technique} — ${tip.why} → ${tip.try}${cwe} [rule: ${tip.ruleId}]${tested}`;
 }
 
 /**

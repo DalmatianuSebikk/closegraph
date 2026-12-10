@@ -20,6 +20,10 @@
  * - No scope rules is a fact the agent must act on, not a gap to gloss over: an
  *   empty scope means "everything" to the plugin, but not to a test — so the
  *   prompt says so and sends the agent to the analyst before anything is sent.
+ * - What the analyst adds to a test rides verbatim: one bullet per line under
+ *   `The analyst adds:`, after the facts and before the scope rules. It names
+ *   what else to test, never what the rules allow — they still close the
+ *   prompt and still bound the test.
  */
 import type { VerdictOutcome } from "../surface/types.js";
 
@@ -70,6 +74,11 @@ export interface TestTipInput {
   roles: string[];
   /** Stored observation ids the tip rests on. */
   evidence: string[];
+  /**
+   * What the analyst adds to the test, in their own words — what else to try, or what to
+   * know going in. Absent when they added nothing; the rules below still bound the test.
+   */
+  additions?: string;
 }
 
 /**
@@ -92,6 +101,9 @@ export function buildTestTipPrompt(input: TestTipInput): string {
   if (input.tested !== undefined) lines.push(`Tested before: ${input.tested.outcome} — ${input.tested.note ?? "—"}`);
   if (input.evidence.length > 0) lines.push(`Evidence: ${input.evidence.join(", ")}`);
   if (input.roles.length > 0) lines.push(`Known roles: ${input.roles.join(", ")}`);
+  // the analyst's additions ride verbatim, one bullet per line — a blank line is no addition: the label never stands with nothing under it
+  const added = (input.additions ?? "").split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  if (added.length > 0) lines.push("The analyst adds:", ...bullets(added));
   lines.push(
     ...(input.scope.length > 0
       ? ["Scope rules:", ...bullets(input.scope)]
