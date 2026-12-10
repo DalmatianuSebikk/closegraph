@@ -337,7 +337,7 @@ export function SurfaceWorkspace(props: SurfaceWorkspaceProps) {
             }}>
             <text width={1} height={1} fg={border()}>│</text>
             <box width={inner()} height={1} flexDirection="row" flexShrink={0}>
-              <For each={parts()}>{(segment) => <Run text={segment.text} color={color(segment.tone)} bold={cursor() || segment.tone === "selected"} />}</For>
+              <For each={parts()}>{(segment) => <Run text={segment.text} color={color(segment.tone)} bold={cursor() || segment.tone === "selected" || segment.text.startsWith("▌")} />}</For>
             </box>
             <text width={1} height={1} fg={border()}>│</text>
           </box>;

@@ -60,7 +60,11 @@ type Bookmark = {
   selectedFunctionality: string | undefined; selectedEndpoint: string | undefined;
   evidenceNode: string | undefined;
 };
-interface InspectorLine { text: string; ref?: string; tone?: WorkspaceTone; action?: WorkspaceAction; node?: string }
+interface InspectorLine {
+  text: string; ref?: string; tone?: WorkspaceTone; action?: WorkspaceAction; node?: string;
+  /** Presentation only: coloured runs of the same text, and the margin wrapped rows continue at. */
+  segments?: WorkspaceSegment[]; indent?: number;
+}
 
 const DEFAULT_VIEW: WorkspaceView = { height: 20, inspectorWidth: 40, mainWidth: 80, treeWidth: 30, panels: ["tabs", "tree", "main", "inspector"] };
 /** Children a collapsed-by-default branch shows before `… +N more`; related-record lists in the inspector use the same cap. */
@@ -124,6 +128,54 @@ function wrap(text: string, width: number): string[] {
     }
   }
   return result;
+}
+
+/**
+ * Wrap a line made of coloured segments. Text breaks the way `wrap` breaks it; the tone of the
+ * segment a piece came from travels with it, so a label or value keeps its colour across rows.
+ */
+function wrapSegments(segments: WorkspaceSegment[], width: number, indent = 0): WorkspaceSegment[][] {
+  const limit = Math.max(2, width);
+  // A continuation indent never fills a row on its own.
+  const pad = " ".repeat(Math.min(Math.max(0, indent), limit >> 1));
+  const rows: WorkspaceSegment[][] = [];
+  let row: WorkspaceSegment[] = [];
+  let used = 0;
+  let continued = false;
+  const endRow = () => { rows.push(row); row = []; used = 0; continued = true; };
+  for (const segment of segments) {
+    const tone = segment.tone;
+    terminalText(segment.text).split("\n").forEach((part, index) => {
+      if (index) endRow();
+      let remaining = part;
+      while (remaining) {
+        // Wrapped rows continue at the margin the line was set in from.
+        if (!row.length && continued && pad) { row.push({ text: pad }); used = pad.length; }
+        const head = clipColumns(remaining, limit - used);
+        if (!head) {
+          // Nothing fits what is left of this row (a wide character at the edge): end the row, or —
+          // when it holds nothing but the indent — let one character through so the loop always advances.
+          if (row.length > (continued && pad ? 1 : 0)) { rows.push(row); row = []; continue; }
+          const first = String.fromCodePoint(remaining.codePointAt(0)!);
+          row.push({ text: first, ...(tone ? { tone } : {}) });
+          remaining = remaining.slice(first.length);
+          continue;
+        }
+        const lastSpace = head.lastIndexOf(" ");
+        let piece = head;
+        let cut = head.length;
+        if (head.length !== remaining.length && lastSpace > 0) { piece = head.slice(0, lastSpace); cut = lastSpace; }
+        if (piece.trim() || row.length) {
+          row.push({ text: piece, ...(tone ? { tone } : {}) });
+          used += columnWidthOf(piece);
+        }
+        remaining = remaining.slice(cut).replace(/^ +/, "");
+      }
+    });
+  }
+  if (row.length) rows.push(row);
+  if (!rows.length) rows.push([]); // an empty line is a row of its own
+  return rows;
 }
 
 /** One row under construction: text grows by terminal column; picks remember where a clickable run landed. */
@@ -1152,14 +1204,101 @@ export class SurfaceWorkspaceModel {
     return lines;
   }
   detailText(): string { return this.inspectorLines().map((line) => line.text).join("\n"); }
+  /**
+   * Presentation pass over the inspector: labels are muted, values keep the text colour, and the
+   * words that decide what a record means (testing outcome, go-ahead, state change, matrix
+   * cells) carry their semantic tone. Blocks are separated by a blank line. No text changes.
+   */
+  private readableInspector(lines: InspectorLine[]): InspectorLine[] {
+    const LABEL = /^([A-Z][A-Za-z\- ]*?)(?: \(\d+\))?: /;
+    const outcomeTone = (outcome?: string): WorkspaceTone => outcome === "confirmed" ? "m3" : outcome === "not-exploitable" ? "ok" : outcome === "inconclusive" ? "partial" : "unknown";
+    const tickTone = (tick: string): WorkspaceTone => tick === "✓" ? "accent" : tick === "~" ? "partial" : "unknown";
+    const muted = (text: string): WorkspaceSegment => ({ text, tone: "muted" });
+    const out: InspectorLine[] = [];
+    let stored = false;
+    let table = "";
+    let prose = false;
+    const gap = () => { if (out.length && out[out.length - 1].text !== "") out.push({ text: "" }); };
+    lines.forEach((line, index) => {
+      const text = line.text;
+      const extra = { ...(line.ref ? { ref: line.ref } : {}), ...(line.action ? { action: line.action, node: line.node } : {}) };
+      if (text.startsWith("▌")) { out.push(line); stored = /^▌Stored/.test(text); table = ""; prose = false; return; }
+      if (!text.trim()) { gap(); prose = false; return; }
+      if (stored) { out.push({ ...extra, text, segments: [muted(text)] }); return; }
+      if (text === "Why:" || text === "Try:") {
+        gap(); out.push({ ...extra, text, segments: [{ text, tone: "accent" }] }); table = ""; prose = false; return;
+      }
+      const indented = text.startsWith("  ");
+      const nextIndented = lines[index + 1]?.text.startsWith("  ") ?? false;
+      if (!indented && nextIndented) {
+        // A list title: the rows under it carry their own colours.
+        if (/^(Matrix \(\d+\)|Verdicts \(\d+\)):$/.test(text)) gap();
+        out.push({ ...extra, text });
+        table = /^(Matrix \(\d+\)|Member endpoints \(\d+\)):$/.test(text) ? "matrix" : /^Verdicts \(\d+\):$/.test(text) ? "verdicts" : "";
+        prose = false;
+        return;
+      }
+      if (indented) {
+        const rest = text.slice(2);
+        let segments: WorkspaceSegment[];
+        if (rest.startsWith("↗")) segments = [{ text: "  ↗", tone: "accent" }, { text: rest.slice(1) }];
+        else if (rest.startsWith("…") || rest.startsWith("—")) segments = [muted(text)];
+        else if (table === "matrix") {
+          const cell = /^(.+?): (ok|denied|~|\?)( — .*)?$/.exec(rest);
+          segments = cell ? [muted(`  ${cell[1]}:`), { text: ` ${cell[2]}`, tone: CELL_TONE[cell[2] as keyof typeof CELL_TONE] }, muted(cell[3] ?? "")] : [{ text }];
+        } else if (table === "verdicts") {
+          const verdict = /^(\S+?): (confirmed|not-exploitable|inconclusive)(.*)$/.exec(rest);
+          segments = verdict ? [muted(`  ${verdict[1]}:`), { text: ` ${verdict[2]}`, tone: outcomeTone(verdict[2]) }, muted(verdict[3])] : [{ text }];
+        } else segments = [{ text }];
+        out.push({ ...extra, text, segments });
+        return;
+      }
+      const label = LABEL.exec(text);
+      if (label) {
+        const name = label[1];
+        const head = label[0].trimEnd();
+        // The matched prefix (`Label (n): `) is the label run; the value follows it.
+        const value = text.slice(label[0].length);
+        if (name === "Testing" || name === "Intended roles" || prose) gap();
+        const link = line.ref ? "accent" : undefined;
+        let segments: WorkspaceSegment[];
+        if (name === "Marker") {
+          const marker = /^(!!!|!!|!)/.exec(value);
+          segments = [muted(head), marker ? { text: ` ${marker[1]}`, tone: markerTone(marker[1]) } : { text: ` ${value}`, tone: "unknown" }];
+          if (marker) segments.push({ text: value.slice(marker[1].length) });
+        } else if (name === "Testing") {
+          // The first word carries the meaning: a verdict outcome, or a node's tick.
+          const tick = /^[✓~○—]/.exec(value);
+          const outcome = /^(confirmed|not-exploitable|inconclusive)\b/.exec(value);
+          const lead = tick ?? outcome;
+          segments = [muted(head), { text: ` ${lead ? lead[0] : value}`, tone: tick ? tickTone(tick[1]) : outcomeTone(outcome?.[1]) }];
+          if (lead) segments.push({ text: value.slice(lead[0].length) });
+        } else if ((name === "Needs go-ahead" || name === "State changing") && value === "yes") {
+          segments = [muted(head), { text: ` ${value}`, tone: name === "Needs go-ahead" ? "partial" : "m3" }];
+        } else if (name === "Scope" && value.includes("OUT OF SCOPE")) {
+          segments = [muted(head), muted(` ${value}`)];
+        } else segments = [muted(head), { text: ` ${value}`, tone: link }];
+        out.push({ ...extra, text, segments });
+        table = ""; prose = false;
+        return;
+      }
+      // The stored text itself (why, try, a description): set in from the margin so it reads as a block.
+      if (/^Route family/.test(text)) gap();
+      const indentedText = `  ${text}`;
+      out.push({ ...extra, text: indentedText, segments: [{ text: indentedText, ...(line.tone ? { tone: line.tone } : {}) }], indent: 2 });
+      prose = true;
+    });
+    return out;
+  }
   inspector(width: number): WorkspaceRow[] {
     const key = `${this.data.revision}:${this.selection}:${this.tab}:${this.roleIndex}:${this.matrixLevel}:${width}:${this.showOutOfScope}:${[...this.inspectorMore].join(",")}`;
     if (this.inspectorCache?.key === key) return this.inspectorCache.rows;
     const rows: WorkspaceRow[] = [];
-    this.inspectorLines().forEach((line, i) => {
+    this.readableInspector(this.inspectorLines()).forEach((line, i) => {
       const extra = { ...(line.ref ? { ref: line.ref } : {}), ...(line.action ? { action: line.action, node: line.node } : {}) };
-      for (const part of wrap(line.text, width)) {
-        rows.push({ id: `detail:${i}`, text: part, segments: line.tone ? [{ text: part, tone: line.tone }] : undefined, ...extra });
+      const segments = line.segments ?? (line.tone ? [{ text: line.text, tone: line.tone }] : [{ text: line.text }]);
+      for (const parts of wrapSegments(segments, width, line.indent ?? 0)) {
+        rows.push({ id: `detail:${i}`, text: parts.map((part) => part.text).join(""), segments: parts, ...extra });
       }
     });
     this.inspectorCache = { key, rows };
