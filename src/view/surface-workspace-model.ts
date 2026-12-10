@@ -155,9 +155,10 @@ function wrapSegments(segments: WorkspaceSegment[], width: number, indent = 0): 
         if (!head) {
           // Nothing fits what is left of this row (a wide character at the edge): end the row, or —
           // when it holds nothing but the indent — let one character through so the loop always advances.
-          if (row.length > (continued && pad ? 1 : 0)) { rows.push(row); row = []; continue; }
+          if (row.length > (continued && pad ? 1 : 0)) { rows.push(row); row = []; used = 0; continue; }
           const first = String.fromCodePoint(remaining.codePointAt(0)!);
           row.push({ text: first, ...(tone ? { tone } : {}) });
+          used += columnWidthOf(first);
           remaining = remaining.slice(first.length);
           continue;
         }
